@@ -221,8 +221,31 @@ class ConversationCreateSerializer(serializers.Serializer):
 
 
 class SendMessageSerializer(serializers.Serializer):
-    ciphertext = StrictCharField(allow_blank=False, help_text="Base64 ciphertext string")
-    nonce = StrictCharField(max_length=255, allow_blank=False, help_text="Base64 nonce / IV")
+    message = StrictCharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Plaintext message body (allowed only for non-E2EE Gym conversations).",
+    )
+    plaintext = StrictCharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Alias for 'message' (allowed only for non-E2EE Gym conversations).",
+    )
+    ciphertext = StrictCharField(
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Base64 ciphertext string (required for Personal E2EE chats).",
+    )
+    nonce = StrictCharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Base64 nonce / IV (required for Personal E2EE chats).",
+    )
     ephemeral_public_key = StrictCharField(required=False, allow_blank=True, default="")
     recipient_key_fingerprint = StrictCharField(required=False, allow_blank=True, default="")
     sender_device_id = StrictCharField(max_length=100, required=False, allow_blank=True, default="")
@@ -247,10 +270,20 @@ class SendMessageSerializer(serializers.Serializer):
         help_text="Optional blinded HMAC-SHA256 keyword tokens derived from a shared conversation search key.",
     )
 
+    def validate(self, attrs):
+        has_cipher = bool((attrs.get("ciphertext") or "").strip()) and bool((attrs.get("nonce") or "").strip())
+        has_plain = bool((attrs.get("message") or attrs.get("plaintext") or "").strip())
+        if not has_cipher and not has_plain:
+            raise serializers.ValidationError(
+                "Provide either encrypted ('ciphertext' and 'nonce') or 'message' payload."
+            )
+        return attrs
+
 
 class EncryptedMessageSerializer(serializers.ModelSerializer):
     sender_gym_name = serializers.CharField(source="sender_gym.name", read_only=True)
     sender_user_full_name = serializers.SerializerMethodField()
+    message = serializers.SerializerMethodField()
 
     class Meta:
         model = EncryptedMessage
@@ -263,6 +296,8 @@ class EncryptedMessageSerializer(serializers.ModelSerializer):
             "sender_gym_id",
             "sender_gym_name",
             "sender_device_id",
+            "is_encrypted",
+            "message",
             "ciphertext",
             "nonce",
             "ephemeral_public_key",
@@ -278,6 +313,12 @@ class EncryptedMessageSerializer(serializers.ModelSerializer):
     def get_sender_user_full_name(self, obj):
         if obj.sender_user:
             return f"{obj.sender_user.first_name} {obj.sender_user.last_name}".strip()
+        return None
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_message(self, obj):
+        if not obj.is_encrypted:
+            return obj.plaintext
         return None
 
 
@@ -444,14 +485,27 @@ class UserE2EEBackupChangeCodeSerializer(serializers.Serializer):
 class ChatHistorySearchSerializer(serializers.Serializer):
     tokens = serializers.ListField(
         child=StrictCharField(max_length=128, allow_blank=False),
-        min_length=1,
+        required=False,
+        default=list,
         max_length=20,
+    )
+    q = StrictCharField(
+        max_length=255,
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="Plaintext keyword search for non-E2EE Gym conversations.",
     )
     match_mode = serializers.ChoiceField(choices=["all", "any"], required=False, default="all")
     conversation_id = StrictUUIDField(required=False, allow_null=True, default=None)
     gym_id = StrictUUIDField(required=False, allow_null=True, default=None)
     limit = StrictIntegerField(required=False, default=20, min_value=1, max_value=50)
     matches_per_chat = StrictIntegerField(required=False, default=5, min_value=1, max_value=20)
+
+    def validate(self, attrs):
+        if not attrs.get("tokens") and not (attrs.get("q") or "").strip():
+            raise serializers.ValidationError("Provide either blinded 'tokens' or plaintext keyword 'q'.")
+        return attrs
 
 
 class MessageSearchIndexItemSerializer(serializers.Serializer):

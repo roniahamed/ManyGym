@@ -87,9 +87,7 @@ def get_user_e2ee_backup_public_key(user_identifier: str) -> Optional[Dict[str, 
 
 
 def get_user_e2ee_backup_status(user: User) -> Dict[str, Any]:
-    """
-    Returns Messenger-style E2EE PIN/password backup status and KDF parameters (without encrypted blob).
-    """
+    """Returns personal user E2EE backup status and KDF parameters (without encrypted blob)."""
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
     if not backup:
         return {
@@ -139,9 +137,7 @@ def get_user_e2ee_backup_status(user: User) -> Dict[str, Any]:
 
 
 def get_user_e2ee_backup_for_fetch(user: User) -> UserE2EEBackup:
-    """
-    Fetches the user's active E2EE backup record, enforcing lockout checks.
-    """
+    """Fetches the personal user's active E2EE backup record, enforcing lockout checks."""
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
     if not backup:
         raise ResourceNotFoundError("No active E2EE backup found for this account.")
@@ -466,6 +462,8 @@ def list_conversation_messages(
             "sender_gym__id",
             "sender_gym__name",
             "sender_device_id",
+            "is_encrypted",
+            "plaintext",
             "ciphertext",
             "nonce",
             "ephemeral_public_key",
@@ -491,7 +489,8 @@ def list_conversation_messages(
 
 def search_chat_history(
     user: User,
-    tokens: List[str],
+    tokens: Optional[List[str]] = None,
+    query: Optional[str] = None,
     gym: Optional[Gym] = None,
     conversation_id: Optional[str] = None,
     match_mode: str = "all",
@@ -499,9 +498,9 @@ def search_chat_history(
     matches_per_chat: int = 5,
 ) -> Dict[str, Any]:
     """
-    WhatsApp-style zero-knowledge chat history search across conversations.
-    Matches blinded HMAC-SHA256 keyword tokens and returns matching conversations
-    along with their matching EncryptedMessage records so the client decrypts & highlights locally.
+    WhatsApp-style chat history search across conversations:
+    - Personal E2EE chats: matches blinded HMAC-SHA256 keyword `tokens`.
+    - Non-E2EE Gym chats (user_to_gym, gym_to_gym): also supports plain keyword `query` (`q`).
     """
     cleaned_tokens: List[str] = []
     seen = set()
@@ -519,14 +518,22 @@ def search_chat_history(
         if len(cleaned_tokens) >= 20:
             break
 
-    if not cleaned_tokens:
-        raise DomainValidationError("At least one blinded search token is required.")
+    clean_query = query.strip() if isinstance(query, str) else ""
+    if "\x00" in clean_query:
+        raise DomainValidationError("Null characters are not allowed in search query.")
+
+    if not cleaned_tokens and not clean_query:
+        raise DomainValidationError("Provide at least one blinded search token or a plaintext keyword 'q'.")
 
     safe_limit = min(max(int(limit or 20), 1), 50)
     safe_matches_per_chat = min(max(int(matches_per_chat or 5), 1), 20)
     normalized_mode = (match_mode or "all").strip().lower()
     if normalized_mode not in ("all", "any"):
         raise DomainValidationError("match_mode must be 'all' or 'any'.")
+
+    target_conv = None
+    if conversation_id:
+        target_conv = get_conversation_by_id(str(conversation_id), user, gym=gym, prefetch_participants=False)
 
     # Scope to conversations accessible by the user (or active gym context)
     if gym:
@@ -544,27 +551,38 @@ def search_chat_history(
         )
         owner_q = Q(owner_user=user) | Q(owner_user__isnull=True, owner_gym__isnull=True)
 
-    token_qs = MessageSearchToken.objects.filter(
-        conv_access_q,
-        owner_q,
-        token_hash__in=cleaned_tokens,
-    )
-
-    if conversation_id:
-        target_conv = get_conversation_by_id(str(conversation_id), user, gym=gym, prefetch_participants=False)
-        token_qs = token_qs.filter(conversation=target_conv)
-
-    if normalized_mode == "all" and len(cleaned_tokens) > 1:
-        matching_msg_ids_qs = (
-            token_qs.values("message_id")
-            .annotate(tok_cnt=Count("token_hash", distinct=True))
-            .filter(tok_cnt=len(cleaned_tokens))
-            .values("message_id")
+    matching_id_filter = Q()
+    if cleaned_tokens:
+        token_qs = MessageSearchToken.objects.filter(
+            conv_access_q,
+            owner_q,
+            token_hash__in=cleaned_tokens,
         )
-        base_msg_qs = EncryptedMessage.objects.filter(id__in=matching_msg_ids_qs)
-    else:
-        matching_msg_ids_qs = token_qs.values("message_id").distinct()
-        base_msg_qs = EncryptedMessage.objects.filter(id__in=matching_msg_ids_qs)
+        if target_conv:
+            token_qs = token_qs.filter(conversation=target_conv)
+
+        if normalized_mode == "all" and len(cleaned_tokens) > 1:
+            matching_msg_ids_qs = (
+                token_qs.values("message_id")
+                .annotate(tok_cnt=Count("token_hash", distinct=True))
+                .filter(tok_cnt=len(cleaned_tokens))
+                .values("message_id")
+            )
+        else:
+            matching_msg_ids_qs = token_qs.values("message_id").distinct()
+        matching_id_filter |= Q(id__in=matching_msg_ids_qs)
+
+    if clean_query:
+        plain_qs = EncryptedMessage.objects.filter(
+            conv_access_q,
+            is_encrypted=False,
+            plaintext__icontains=clean_query,
+        )
+        if target_conv:
+            plain_qs = plain_qs.filter(conversation=target_conv)
+        matching_id_filter |= Q(id__in=plain_qs.values("id"))
+
+    base_msg_qs = EncryptedMessage.objects.filter(matching_id_filter)
 
     # Aggregate matches per conversation ordered by latest match timestamp
     conv_aggs = list(

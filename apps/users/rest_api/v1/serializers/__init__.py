@@ -28,6 +28,8 @@ from apps.users.rest_api.v1.serializers.profile_serializers import (
     DetailsAboutYouSerializer,
     UserAboutResponseSerializer,
     UserAboutUpdateSerializer,
+    UserProfileMediaUpdateSerializer,
+    UserProfileMediaResponseSerializer,
 )
 from apps.users.rest_api.v1.serializers.social_serializers import (
     FollowUserItemSerializer,
@@ -84,6 +86,8 @@ __all__ = [
     "DetailsAboutYouSerializer",
     "UserAboutResponseSerializer",
     "UserAboutUpdateSerializer",
+    "UserProfileMediaUpdateSerializer",
+    "UserProfileMediaResponseSerializer",
     "FollowUserItemSerializer",
     "UserFollowActionResponseSerializer",
     "FollowActionSerializer",

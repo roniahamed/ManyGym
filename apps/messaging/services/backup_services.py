@@ -50,11 +50,8 @@ def set_user_e2ee_backup(
     max_attempts: int = 10,
 ) -> UserE2EEBackup:
     """
-    Creates or updates a user's Messenger-style 5-digit PIN/password E2EE key backup.
-    Supports both:
-    - 5-digit recovery_code mode (generates/encrypts Master X25519 + Search keys using PBKDF2+HKDF+ChaCha20Poly1305)
-    - Zero-knowledge client-encrypted bundle mode (stores client-encrypted bundle + auth_proof)
-    Plaintext recovery codes and unencrypted private keys are never persisted in the database.
+    Creates or updates a Personal profile's Messenger-style 5-digit PIN/password E2EE key backup.
+    Supports both 5-digit recovery_code mode and zero-knowledge client-encrypted bundle mode.
     """
     if kdf_algorithm not in ALLOWED_KDF_ALGORITHMS:
         raise DomainValidationError(f"Unsupported kdf_algorithm '{kdf_algorithm}'.")
@@ -302,7 +299,7 @@ def change_user_e2ee_backup_secret(
     backup_public_key: Optional[str] = None,
 ) -> UserE2EEBackup:
     """
-    Rotates the 5-digit recovery code / E2EE password protecting the backup while preserving
+    Rotates the 5-digit recovery code / E2EE password protecting the Personal backup while preserving
     the underlying Master Keypair & Search Key so historical messages remain decryptable.
     """
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
@@ -396,7 +393,7 @@ def change_user_e2ee_backup_secret(
 
 @transaction.atomic
 def delete_user_e2ee_backup(user: User) -> None:
-    """Deletes the user's E2EE backup."""
+    """Deletes the personal user's E2EE backup."""
     deleted_count, _ = UserE2EEBackup.objects.filter(user=user).delete()
     if not deleted_count:
         raise ResourceNotFoundError("No E2EE backup found to delete.")

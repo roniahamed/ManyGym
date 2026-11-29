@@ -245,8 +245,10 @@ ws://localhost:8000/ws/chat/?token=<ACCESS_TOKEN>&gym_id=<OPTIONAL_GYM_ID>
   - Excludes self, blocked users (both directions), and deleted/deactivated accounts.
   - Returns `relationship` (`"mutual"`, `"following"`, `"follower"`), `can_message`, existing `conversation_id` (or `null`), and `has_e2ee_keys`.
 
-### 8. Messenger-Style 5-Digit Recovery Code E2EE Backup & New Device History Restore
-Encrypted messages are persistently stored on the server (`EncryptedMessage`) so users can access their full chat history across multiple devices. Users protect their Master/Backup E2EE Keypair and Search Index Key using a **5-digit numeric recovery code** (e.g., `"48291"`), enabling instant recovery and decryption of historical messages on any new device.
+### 8. Messenger-Style 5-Digit Recovery Code E2EE Backup & New Device History Restore (Personal Profile Only)
+- **Personal Profiles (`user_to_user`)**: End-to-end encrypted. Encrypted messages are stored on the server (`EncryptedMessage`) and users protect their Master/Backup E2EE Keypair and Search Index Key using a **5-digit numeric recovery code** (`/api/v1/messaging/keys/backup/status/`, `/keys/backup/`, `/keys/backup/restore/`, `/keys/backup/change-code/`).
+- **Gym Profiles (`user_to_gym`, `gym_to_gym`)**: Not end-to-end encrypted (similar to Messenger Pages). Gym chats accept plaintext `message` payloads directly without E2EE device keys or a recovery code, so authorized Gym owners and staff can read and reply across devices immediately.
+- **`GET /api/v1/messaging/keys/user/{user_id}/`**: Also returns `"backup_key"` (`backup_public_key`, `backup_key_fingerprint`, `key_version`).
 
 - **`GET /api/v1/messaging/keys/backup/status/`**: Check if an active backup exists, `pin_length` (`5`), `secret_type` (`"pin"`), KDF parameters, and brute-force attempt/lockout status.
 - **`POST / PUT /api/v1/messaging/keys/backup/`**:

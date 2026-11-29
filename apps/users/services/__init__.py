@@ -10,6 +10,8 @@ from apps.users.services.auth_services import (
 from apps.users.services.profile_services import (
     update_user_profile,
     update_user_about,
+    update_user_profile_media,
+    delete_user_profile_media,
     create_user_education,
     update_user_education,
     delete_user_education,
@@ -53,6 +55,8 @@ __all__ = [
     "change_password",
     "update_user_profile",
     "update_user_about",
+    "update_user_profile_media",
+    "delete_user_profile_media",
     "create_user_education",
     "update_user_education",
     "delete_user_education",

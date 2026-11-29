@@ -148,8 +148,9 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def handle_send_message(self, content):
         conv_id = content.get("conversation_id")
-        ciphertext = content.get("ciphertext")
-        nonce = content.get("nonce")
+        plaintext = content.get("message") or content.get("plaintext") or ""
+        ciphertext = content.get("ciphertext", "")
+        nonce = content.get("nonce", "")
         ephemeral_public_key = content.get("ephemeral_public_key", "")
         recipient_key_fingerprint = content.get("recipient_key_fingerprint", "")
         sender_device_id = content.get("sender_device_id", "")
@@ -158,8 +159,8 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         search_tokens = content.get("search_tokens", [])
         shared_search_tokens = content.get("shared_search_tokens", [])
 
-        if not conv_id or not ciphertext or not nonce:
-            await self.send_json({"type": "error", "message": "conversation_id, ciphertext, and nonce are required."})
+        if not conv_id or (not plaintext and (not ciphertext or not nonce)):
+            await self.send_json({"type": "error", "message": "conversation_id and message (or ciphertext and nonce) are required."})
             return
 
         try:
@@ -174,6 +175,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
                 sender_type=sender_type,
                 search_tokens=search_tokens,
                 shared_search_tokens=shared_search_tokens,
+                plaintext=plaintext,
             )
             await self.send_json({
                 "type": "message_sent_ack",
@@ -252,7 +254,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             return False
 
     @database_sync_to_async
-    def save_message_async(self, conv_id, ciphertext, nonce, ephemeral_public_key, recipient_key_fingerprint, sender_device_id, encrypted_keys, sender_type, search_tokens=None, shared_search_tokens=None):
+    def save_message_async(self, conv_id, ciphertext, nonce, ephemeral_public_key, recipient_key_fingerprint, sender_device_id, encrypted_keys, sender_type, search_tokens=None, shared_search_tokens=None, plaintext=""):
         conv = get_conversation_by_id(conv_id, self.user, gym=self.active_gym)
         sender_gym = self.active_gym if sender_type == MessageSenderTypeEnum.GYM else None
         return send_encrypted_message(
@@ -268,6 +270,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             sender_gym=sender_gym,
             search_tokens=search_tokens,
             shared_search_tokens=shared_search_tokens,
+            plaintext=plaintext,
         )
 
     @database_sync_to_async

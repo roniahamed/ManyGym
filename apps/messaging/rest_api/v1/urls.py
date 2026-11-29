@@ -23,6 +23,7 @@ urlpatterns = [
     path("keys/gym/register/", GymDeviceKeyRegisterView.as_view(), name="gym-key-register"),
     path("keys/user/<uuid:user_id>/", UserPublicKeyBundleView.as_view(), name="user-key-bundle"),
     path("keys/gym/<uuid:gym_id>/", GymPublicKeyBundleView.as_view(), name="gym-key-bundle"),
+    # Personal E2EE Recovery Code Backup (Personal profiles only)
     path("keys/backup/status/", UserE2EEBackupStatusView.as_view(), name="user-e2ee-backup-status"),
     path("keys/backup/", UserE2EEBackupView.as_view(), name="user-e2ee-backup"),
     path("keys/backup/restore/", UserE2EEBackupRestoreView.as_view(), name="user-e2ee-backup-restore"),

@@ -40,8 +40,8 @@ class ConversationParticipantAdmin(admin.ModelAdmin):
 
 @admin.register(EncryptedMessage)
 class EncryptedMessageAdmin(admin.ModelAdmin):
-    list_display = ("id", "conversation", "sender_type", "sender_user", "sender_gym", "delivery_status", "sent_at")
-    list_filter = ("sender_type", "delivery_status")
+    list_display = ("id", "conversation", "sender_type", "sender_user", "sender_gym", "is_encrypted", "delivery_status", "sent_at")
+    list_filter = ("sender_type", "is_encrypted", "delivery_status")
     search_fields = ("id", "sender_user__email", "sender_gym__name")
 
 

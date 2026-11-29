@@ -2,7 +2,12 @@ from rest_framework import serializers
 from drf_spectacular.utils import extend_schema_field
 from apps.users.models import User, UserProfile, UserEducation, UserSocialLink
 from common.enums import GenderEnum, SocialPlatformEnum
-from common.serializers import StrictCharField, StrictBooleanField, validate_uploaded_image
+from common.serializers import (
+    StrictCharField,
+    StrictBooleanField,
+    AbsoluteMediaURLField,
+    validate_uploaded_image,
+)
 
 
 class FlexibleDateField(serializers.DateField):
@@ -101,7 +106,8 @@ class UserAboutResponseSerializer(serializers.Serializer):
     user_id = serializers.UUIDField(source="id")
     first_name = serializers.CharField()
     last_name = serializers.CharField()
-    avatar_url = serializers.CharField(source="profile.avatar_url", allow_null=True)
+    avatar_url = AbsoluteMediaURLField(source="profile.avatar_url", allow_null=True)
+    cover_photo_url = AbsoluteMediaURLField(source="profile.cover_photo_url", allow_null=True)
     is_private = serializers.BooleanField(source="profile.is_private")
     personal_details = serializers.SerializerMethodField()
     education_list = UserEducationSerializer(source="educations", many=True)
@@ -175,15 +181,30 @@ class UserAboutUpdateSerializer(serializers.Serializer):
     )
     about_you = StrictCharField(required=False, allow_blank=True, max_length=320)
     favourite_quote = StrictCharField(required=False, allow_blank=True, max_length=160)
+    avatar_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    avatar = serializers.FileField(required=False, allow_null=True)
+    profile_picture_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    profile_picture = serializers.FileField(required=False, allow_null=True)
+    cover_photo_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    cover_photo = serializers.FileField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        validate_uploaded_image(attrs.get("avatar"), field_name="avatar")
+        validate_uploaded_image(attrs.get("profile_picture"), field_name="profile_picture")
+        validate_uploaded_image(attrs.get("cover_photo"), field_name="cover_photo")
+        return attrs
 
 
 class UserProfileSerializer(serializers.ModelSerializer):
     current_address = serializers.CharField(source="address", read_only=True)
+    avatar_url = AbsoluteMediaURLField(read_only=True, allow_null=True)
+    cover_photo_url = AbsoluteMediaURLField(read_only=True, allow_null=True)
 
     class Meta:
         model = UserProfile
         fields = [
             "avatar_url",
+            "cover_photo_url",
             "address",
             "current_address",
             "home_town",
@@ -233,6 +254,18 @@ class UpdateProfileSerializer(serializers.Serializer):
         allow_null=True,
         help_text="Direct avatar image upload (multipart/form-data). Max size: 10MB. Formats: JPEG, PNG, WebP, BMP, GIF, HEIC, TIFF. Automatically corrects orientation and converts directly to WebP.",
     )
+    profile_picture_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    profile_picture = serializers.FileField(
+        required=False,
+        allow_null=True,
+        help_text="Alias for avatar upload (multipart/form-data). Max size: 10MB.",
+    )
+    cover_photo_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    cover_photo = serializers.FileField(
+        required=False,
+        allow_null=True,
+        help_text="Direct cover photo upload (multipart/form-data). Max size: 10MB. Automatically corrects orientation and converts directly to WebP.",
+    )
     address = StrictCharField(required=False, allow_blank=True, max_length=500)
     city = StrictCharField(required=False, allow_blank=True, max_length=100)
     country = StrictCharField(required=False, allow_blank=True, max_length=100)
@@ -243,7 +276,43 @@ class UpdateProfileSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         validate_uploaded_image(attrs.get("avatar"), field_name="avatar")
+        validate_uploaded_image(attrs.get("profile_picture"), field_name="profile_picture")
+        validate_uploaded_image(attrs.get("cover_photo"), field_name="cover_photo")
         return attrs
+
+
+class UserProfileMediaUpdateSerializer(serializers.Serializer):
+    avatar_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    avatar = serializers.FileField(required=False, allow_null=True)
+    profile_picture_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    profile_picture = serializers.FileField(required=False, allow_null=True)
+    cover_photo_url = StrictCharField(required=False, allow_blank=True, max_length=1000)
+    cover_photo = serializers.FileField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        validate_uploaded_image(attrs.get("avatar"), field_name="avatar")
+        validate_uploaded_image(attrs.get("profile_picture"), field_name="profile_picture")
+        validate_uploaded_image(attrs.get("cover_photo"), field_name="cover_photo")
+        media_keys = (
+            "avatar",
+            "avatar_url",
+            "profile_picture",
+            "profile_picture_url",
+            "cover_photo",
+            "cover_photo_url",
+        )
+        if not any(k in attrs and attrs[k] is not None for k in media_keys):
+            raise serializers.ValidationError(
+                "Provide at least one image or URL ('avatar', 'profile_picture', 'cover_photo', or corresponding '_url')."
+            )
+        return attrs
+
+
+class UserProfileMediaResponseSerializer(serializers.Serializer):
+    user_id = serializers.UUIDField(source="id")
+    avatar_url = AbsoluteMediaURLField(source="profile.avatar_url", allow_null=True)
+    profile_picture_url = AbsoluteMediaURLField(source="profile.avatar_url", allow_null=True)
+    cover_photo_url = AbsoluteMediaURLField(source="profile.cover_photo_url", allow_null=True)
 
 
 UserProfileUpdateSerializer = UpdateProfileSerializer

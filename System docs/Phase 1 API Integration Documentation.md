@@ -481,6 +481,7 @@ To switch to a gym context, user must be:
     "is_verified": true,
     "profile": {
       "avatar_url": "https://cdn.manygym.com/avatars/alex.jpg",
+      "cover_photo_url": "https://cdn.manygym.com/users/covers/alex-cover.webp",
       "address": "123 Market Street",
       "city": "San Francisco",
       "country": "United States",
@@ -509,18 +510,33 @@ To switch to a gym context, user must be:
 }
 ```
 
-### 12. PATCH `/api/v1/auth/me/`
-- **Summary**: Updates profile attributes.
+### 12. PATCH `/api/v1/auth/me/` (or `/api/v1/users/me/`)
+- **Summary**: Updates profile attributes, including `avatar` / `profile_picture` and `cover_photo` (multipart/form-data file upload or `_url` string).
 - **Request Example**:
 ```json
 {
   "first_name": "Alexandra",
   "phone": "+14155559988",
   "city": "San Francisco",
-  "country": "United States"
+  "country": "United States",
+  "avatar_url": "https://cdn.manygym.com/avatars/alex.webp",
+  "cover_photo_url": "https://cdn.manygym.com/users/covers/alex-cover.webp"
 }
 ```
 - **Success (200)**: Returns updated user profile structure.
+
+### 12b. GET / POST / PATCH / DELETE `/api/v1/users/profile/media/` & GET `/api/v1/users/<user_id>/profile/media/`
+- **Summary**: Dedicated endpoints for uploading (`POST`/`PATCH`, multipart/form-data or JSON URL), retrieving (`GET`), and deleting (`DELETE ?type=avatar|cover_photo|all`) the user's profile picture (`avatar` / `profile_picture`) and `cover_photo`.
+- **Public GET**: `GET /api/v1/users/<user_id>/profile/media/` (or `/api/v1/users/<user_id>/media/`) enforces soft-deleted (`404`), deactivated (`400`), blocked (`403`), and private-profile (`403`) rules.
+- **Success Response (200 OK)**:
+```json
+{
+  "user_id": "b3e0c0fa-2384-48f8-b3d5-e357e62a0a20",
+  "avatar_url": "https://api.manygym.com/media/avatars/alex.webp",
+  "profile_picture_url": "https://api.manygym.com/media/avatars/alex.webp",
+  "cover_photo_url": "https://api.manygym.com/media/users/covers/alex-cover.webp"
+}
+```
 
 ---
 
@@ -548,6 +564,7 @@ Retrieves the complete Public Profile → About section for the authenticated us
   "first_name": "Alex",
   "last_name": "Morgan",
   "avatar_url": "https://cdn.manygym.com/avatars/alex.webp",
+  "cover_photo_url": "https://cdn.manygym.com/users/covers/alex-cover.webp",
   "is_private": false,
   "personal_details": {
     "current_address": "House 12, Road 5, Dhanmondi, Dhaka",

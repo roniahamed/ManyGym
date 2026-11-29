@@ -55,8 +55,8 @@ def send_encrypted_message(
     conversation: Conversation,
     sender_user: User,
     sender_type: str,
-    ciphertext: str,
-    nonce: str,
+    ciphertext: str = "",
+    nonce: str = "",
     ephemeral_public_key: str = "",
     recipient_key_fingerprint: str = "",
     sender_device_id: str = "",
@@ -64,12 +64,40 @@ def send_encrypted_message(
     sender_gym: Optional[Gym] = None,
     search_tokens: Optional[List[str]] = None,
     shared_search_tokens: Optional[List[str]] = None,
+    plaintext: str = "",
 ) -> EncryptedMessage:
     """
-    Creates and records an E2EE encrypted message and dispatches real-time broadcast events.
+    Creates and records a message and dispatches real-time broadcast events.
+    - Personal (user_to_user) conversations strictly require E2EE (ciphertext + nonce; plaintext is rejected/never stored).
+    - Gym conversations (user_to_gym, gym_to_gym) support plain non-E2EE messaging (`plaintext` / `message`) without E2EE keys,
+      while keeping backward compatibility if an encrypted payload is supplied.
     """
-    if not ciphertext or not nonce:
-        raise DomainValidationError("Ciphertext and nonce are required for E2EE messages.")
+    is_personal_chat = conversation.conversation_type == ConversationTypeEnum.USER_TO_USER
+    clean_plaintext = plaintext.strip() if isinstance(plaintext, str) else ""
+    clean_ciphertext = ciphertext.strip() if isinstance(ciphertext, str) else ""
+    clean_nonce = nonce.strip() if isinstance(nonce, str) else ""
+
+    if is_personal_chat:
+        if not clean_ciphertext or not clean_nonce:
+            raise DomainValidationError("Ciphertext and nonce are required for Personal E2EE messages.")
+        is_encrypted = True
+        stored_plaintext = ""
+        stored_ciphertext = ciphertext
+        stored_nonce = nonce
+    else:
+        # Gym chats (user_to_gym, gym_to_gym) do not require E2EE
+        if clean_plaintext and not (clean_ciphertext and clean_nonce):
+            is_encrypted = False
+            stored_plaintext = clean_plaintext
+            stored_ciphertext = ""
+            stored_nonce = ""
+        elif clean_ciphertext and clean_nonce:
+            is_encrypted = True
+            stored_plaintext = ""
+            stored_ciphertext = ciphertext
+            stored_nonce = nonce
+        else:
+            raise DomainValidationError("Provide 'message' (or encrypted ciphertext and nonce) for gym messaging.")
 
     # Validate sender access to the conversation
     assert_can_access_conversation(sender_user, conversation, gym_context=sender_gym)
@@ -85,15 +113,17 @@ def send_encrypted_message(
         if conversation.conversation_type == ConversationTypeEnum.USER_TO_GYM:
             can_user_message_gym(sender_user, conversation.gym_a)
 
-    # Create the encrypted message record
+    # Create the message record
     message = EncryptedMessage.objects.create(
         conversation=conversation,
         sender_type=sender_type,
         sender_user=sender_user,
         sender_gym=sender_gym if sender_type == MessageSenderTypeEnum.GYM else None,
         sender_device_id=sender_device_id or "",
-        ciphertext=ciphertext,
-        nonce=nonce,
+        is_encrypted=is_encrypted,
+        plaintext=stored_plaintext,
+        ciphertext=stored_ciphertext,
+        nonce=stored_nonce,
         ephemeral_public_key=ephemeral_public_key or "",
         recipient_key_fingerprint=recipient_key_fingerprint or "",
         encrypted_keys=encrypted_keys or {},
@@ -128,7 +158,7 @@ def send_encrypted_message(
 
     # Update conversation metadata
     conversation.last_message_at = message.sent_at
-    conversation.last_message_preview = "🔒 Encrypted Message"
+    conversation.last_message_preview = stored_plaintext[:255] if not is_encrypted else "🔒 Encrypted Message"
     conversation.save(update_fields=["last_message_at", "last_message_preview", "updated_at"])
 
     # Update unread count for other participants using atomic DB-level F expression
@@ -150,6 +180,8 @@ def send_encrypted_message(
         "sender_gym_id": str(message.sender_gym_id) if message.sender_gym_id else None,
         "sender_gym_name": message.sender_gym.name if message.sender_gym else None,
         "sender_device_id": message.sender_device_id,
+        "is_encrypted": message.is_encrypted,
+        "message": message.plaintext if not message.is_encrypted else None,
         "ciphertext": message.ciphertext,
         "nonce": message.nonce,
         "ephemeral_public_key": message.ephemeral_public_key,

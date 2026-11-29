@@ -28,7 +28,20 @@ from apps.messaging.services import (
     change_user_e2ee_backup_secret,
     delete_user_e2ee_backup,
 )
-from common.exceptions import ResourceNotFoundError
+from common.exceptions import DomainValidationError, ResourceNotFoundError
+
+
+def _assert_personal_e2ee_only(request) -> None:
+    """Rejects gym context on E2EE backup endpoints since only Personal profiles use E2EE."""
+    has_gym_param = bool(
+        request.query_params.get("gym_id")
+        or getattr(request, "gym_id", None)
+        or (request.data.get("gym_id") if isinstance(request.data, dict) else None)
+    )
+    if has_gym_param:
+        raise DomainValidationError(
+            "End-to-end encryption and recovery code backups are only enabled for Personal profiles, not Gym profiles."
+        )
 
 
 class UserDeviceKeyRegisterView(APIView):
@@ -166,39 +179,40 @@ class GymPublicKeyBundleView(APIView):
 
 class UserE2EEBackupStatusView(APIView):
     """
-    Returns whether the user has a Messenger-style PIN/password E2EE backup configured,
-    along with KDF parameters and brute-force lockout status.
+    Returns whether the Personal user has a Messenger-style 5-digit recovery code E2EE backup configured,
+    along with KDF parameters and brute-force lockout status. (Personal profiles only.)
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Get E2EE Backup Status",
-        description="Checks whether a Messenger-style PIN/password E2EE key backup exists and returns KDF parameters.",
+        summary="Get Personal E2EE Backup Status",
+        description="Checks whether a 5-digit recovery code E2EE key backup exists for the personal user.",
         responses={200: OpenApiResponse(description="Backup status retrieved.")},
     )
     def get(self, request):
+        _assert_personal_e2ee_only(request)
         status_data = get_user_e2ee_backup_status(request.user)
         return Response(status_data, status=status.HTTP_200_OK)
 
 
 class UserE2EEBackupView(APIView):
     """
-    Manages the user's Messenger-style PIN/password-protected encrypted E2EE key backup.
-    Allows setting, updating, fetching (for client-side restore), and deleting the backup.
+    Manages the Personal user's Messenger-style 5-digit recovery code E2EE key backup.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Fetch E2EE Backup Metadata / Bundle",
+        summary="Fetch Personal E2EE Backup Metadata",
         description=(
             "Fetches the user's E2EE backup parameters. If auth_proof gating is enabled, "
-            "the encrypted_key_bundle is withheld until POST /keys/backup/restore/ verifies the PIN/password."
+            "the encrypted_key_bundle is withheld until POST /keys/backup/restore/ verifies the recovery code."
         ),
         responses={200: OpenApiResponse(description="E2EE backup fetched.")},
     )
     def get(self, request):
+        _assert_personal_e2ee_only(request)
         backup = get_user_e2ee_backup_for_fetch(request.user)
         payload = {
             "backup_public_key": backup.backup_public_key,
@@ -217,7 +231,6 @@ class UserE2EEBackupView(APIView):
             "remaining_attempts": max(0, backup.max_attempts - backup.failed_attempts),
             "last_restored_at": backup.last_restored_at,
         }
-        # Only expose encrypted_key_bundle directly on GET when no server-side auth_proof gate is configured
         if not backup.verifier_hash:
             payload["encrypted_key_bundle"] = backup.encrypted_key_bundle
             payload["nonce"] = backup.nonce
@@ -225,12 +238,13 @@ class UserE2EEBackupView(APIView):
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Set / Update Messenger-style 5-Digit E2EE Recovery Code",
-        description="Configures a 5-digit numeric recovery code (or client-encrypted bundle) for cross-device E2EE message recovery.",
+        summary="Set / Update Personal 5-Digit E2EE Recovery Code",
+        description="Configures a 5-digit numeric recovery code for Personal E2EE message recovery.",
         request=UserE2EEBackupSetSerializer,
         responses={200: OpenApiResponse(description="E2EE backup saved successfully.")},
     )
     def post(self, request):
+        _assert_personal_e2ee_only(request)
         serializer = UserE2EEBackupSetSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -273,30 +287,31 @@ class UserE2EEBackupView(APIView):
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Delete E2EE Backup",
+        summary="Delete Personal E2EE Backup",
         description="Deletes the authenticated user's E2EE key backup.",
         responses={200: OpenApiResponse(description="E2EE backup deleted.")},
     )
     def delete(self, request):
+        _assert_personal_e2ee_only(request)
         delete_user_e2ee_backup(request.user)
         return Response({"message": "E2EE key backup deleted successfully."}, status=status.HTTP_200_OK)
 
 
 class UserE2EEBackupRestoreView(APIView):
     """
-    Restores the user's E2EE backup on a new device using their PIN/password auth_proof
-    (or recovery bundle), optionally registering the new device's public key in the same request.
+    Restores the Personal user's E2EE backup on a new device using their 5-digit recovery code / auth_proof.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Restore E2EE Backup on New Device",
-        description="Verifies backup PIN/password proof, returns the encrypted key bundle, and optionally registers the new device.",
+        summary="Restore Personal E2EE Backup on New Device",
+        description="Verifies backup recovery code / proof and returns restored keys.",
         request=UserE2EEBackupRestoreSerializer,
         responses={200: OpenApiResponse(description="Backup restored successfully.")},
     )
     def post(self, request):
+        _assert_personal_e2ee_only(request)
         serializer = UserE2EEBackupRestoreSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -370,17 +385,18 @@ class UserE2EEBackupRestoreView(APIView):
 
 class UserE2EEBackupChangeCodeView(APIView):
     """
-    Changes the 5-digit recovery code / password protecting the user's E2EE key backup.
+    Changes the 5-digit recovery code / password protecting the Personal user's E2EE key backup.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Change 5-Digit E2EE Recovery Code",
+        summary="Change Personal 5-Digit E2EE Recovery Code",
         request=UserE2EEBackupChangeCodeSerializer,
         responses={200: OpenApiResponse(description="E2EE backup code updated successfully.")},
     )
     def post(self, request):
+        _assert_personal_e2ee_only(request)
         serializer = UserE2EEBackupChangeCodeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data

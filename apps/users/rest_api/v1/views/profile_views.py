@@ -11,6 +11,8 @@ from apps.users.rest_api.v1.serializers import (
     UserProfileMeResponseSerializer,
     UserAboutResponseSerializer,
     UserAboutUpdateSerializer,
+    UserProfileMediaUpdateSerializer,
+    UserProfileMediaResponseSerializer,
     UserEducationSerializer,
     UserEducationInputSerializer,
     UserSocialLinkSerializer,
@@ -19,6 +21,8 @@ from apps.users.rest_api.v1.serializers import (
 from apps.users.services import (
     update_user_profile,
     update_user_about,
+    update_user_profile_media,
+    delete_user_profile_media,
     create_user_education,
     update_user_education,
     delete_user_education,
@@ -184,7 +188,7 @@ Retrieves personal profile data, current active token context, and the full list
 
         return Response(
             {
-                "user": UserSerializer(user).data,
+                "user": UserSerializer(user, context={"request": request}).data,
                 "current_context": {
                     "type": getattr(request, "token_context", "personal"),
                     "gym_id": current_gym_id,
@@ -248,18 +252,34 @@ Updates mutable personal profile attributes (first_name, last_name, phone, addre
             )
         ],
     )
+    def _extract_media_files(self, request, validated_data):
+        avatar = (
+            request.FILES.get("avatar")
+            or request.FILES.get("avatar_file")
+            or request.FILES.get("profile_picture")
+            or validated_data.get("avatar")
+            or validated_data.get("profile_picture")
+        )
+        if avatar:
+            validated_data["avatar"] = avatar
+        cover_photo = (
+            request.FILES.get("cover_photo")
+            or request.FILES.get("cover_photo_file")
+            or validated_data.get("cover_photo")
+        )
+        if cover_photo:
+            validated_data["cover_photo"] = cover_photo
+
     def patch(self, request):
         serializer = UpdateProfileSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         validated_data = dict(serializer.validated_data)
-        avatar = request.FILES.get("avatar") or request.FILES.get("avatar_file") or validated_data.get("avatar")
-        if avatar:
-            validated_data["avatar"] = avatar
+        self._extract_media_files(request, validated_data)
         updated_user = update_user_profile(user=request.user, **validated_data)
         return Response(
             {
                 "message": "Profile updated successfully.",
-                "user": UserSerializer(updated_user).data,
+                "user": UserSerializer(updated_user, context={"request": request}).data,
             },
             status=status.HTTP_200_OK,
         )
@@ -270,6 +290,7 @@ class UserAboutMeView(APIView):
     API endpoint for retrieving and updating the authenticated user's Public Profile -> About details.
     """
     permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
     serializer_class = UserAboutResponseSerializer
 
     @extend_schema(
@@ -350,7 +371,7 @@ Retrieves the current user's complete Public Profile -> About details across all
     )
     def get(self, request):
         user = get_user_about_profile(request.user, requesting_user=request.user)
-        return Response(UserAboutResponseSerializer(user).data, status=status.HTTP_200_OK)
+        return Response(UserAboutResponseSerializer(user, context={"request": request}).data, status=status.HTTP_200_OK)
 
     @extend_schema(
         tags=["User Profile -> About"],
@@ -427,10 +448,30 @@ Supports both structured nested sections (`personal_details`, `education_list`, 
     def patch(self, request):
         serializer = UserAboutUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        updated_user = update_user_about(request.user, **serializer.validated_data)
+        validated_data = dict(serializer.validated_data)
+        avatar = (
+            request.FILES.get("avatar")
+            or request.FILES.get("avatar_file")
+            or request.FILES.get("profile_picture")
+            or validated_data.get("avatar")
+            or validated_data.get("profile_picture")
+        )
+        if avatar:
+            validated_data["avatar"] = avatar
+        cover_photo = (
+            request.FILES.get("cover_photo")
+            or request.FILES.get("cover_photo_file")
+            or validated_data.get("cover_photo")
+        )
+        if cover_photo:
+            validated_data["cover_photo"] = cover_photo
+        updated_user = update_user_about(request.user, **validated_data)
         # Reload with prefetch for clean response representation
         preloaded_user = get_user_about_profile(updated_user, requesting_user=request.user)
-        return Response(UserAboutResponseSerializer(preloaded_user).data, status=status.HTTP_200_OK)
+        return Response(
+            UserAboutResponseSerializer(preloaded_user, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
 
     def put(self, request):
         return self.patch(request)
@@ -466,7 +507,88 @@ Retrieves the public "About" section for a specific user by UUID.
     )
     def get(self, request, user_id):
         user = get_user_about_profile(user_id, requesting_user=request.user)
-        return Response(UserAboutResponseSerializer(user).data, status=status.HTTP_200_OK)
+        return Response(UserAboutResponseSerializer(user, context={"request": request}).data, status=status.HTTP_200_OK)
+
+
+class UserProfileMediaView(APIView):
+    """
+    Dedicated endpoint for retrieving, uploading (POST/PATCH), and deleting
+    the authenticated user's profile picture (avatar) and cover photo.
+    """
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    @extend_schema(
+        tags=["User Profile -> Media"],
+        summary="Get Current User Profile Picture & Cover Photo",
+        responses={200: OpenApiResponse(response=UserProfileMediaResponseSerializer)},
+    )
+    def get(self, request):
+        user = get_user_by_id(request.user.id) or request.user
+        return Response(
+            UserProfileMediaResponseSerializer(user, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=["User Profile -> Media"],
+        summary="Upload / Update User Profile Picture & Cover Photo",
+        request=UserProfileMediaUpdateSerializer,
+        responses={200: OpenApiResponse(response=UserProfileMediaResponseSerializer)},
+    )
+    def post(self, request):
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        for key in ("avatar", "profile_picture", "cover_photo"):
+            if key in request.FILES and key not in data:
+                data[key] = request.FILES[key]
+        if "avatar_file" in request.FILES and "avatar" not in data:
+            data["avatar"] = request.FILES["avatar_file"]
+        if "cover_photo_file" in request.FILES and "cover_photo" not in data:
+            data["cover_photo"] = request.FILES["cover_photo_file"]
+
+        serializer = UserProfileMediaUpdateSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        update_user_profile_media(request.user, **dict(serializer.validated_data))
+        user = get_user_by_id(request.user.id) or request.user
+        payload = UserProfileMediaResponseSerializer(user, context={"request": request}).data
+        payload["message"] = "Profile media updated successfully."
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        return self.post(request)
+
+    @extend_schema(
+        tags=["User Profile -> Media"],
+        summary="Delete User Profile Picture or Cover Photo",
+        responses={200: OpenApiResponse(response=UserProfileMediaResponseSerializer)},
+    )
+    def delete(self, request):
+        media_type = request.query_params.get("type", "all")
+        delete_user_profile_media(request.user, media_type=media_type)
+        user = get_user_by_id(request.user.id) or request.user
+        payload = UserProfileMediaResponseSerializer(user, context={"request": request}).data
+        payload["message"] = "Profile media deleted successfully."
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class UserPublicMediaView(APIView):
+    """
+    Retrieves another user's public profile picture (avatar) and cover photo,
+    enforcing profile privacy and blocklist rules.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["User Profile -> Media"],
+        summary="Get Target User Profile Picture & Cover Photo",
+        responses={200: OpenApiResponse(response=UserProfileMediaResponseSerializer)},
+    )
+    def get(self, request, user_id):
+        user = get_user_about_profile(user_id, requesting_user=request.user)
+        return Response(
+            UserProfileMediaResponseSerializer(user, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 class UserEducationListCreateView(APIView):

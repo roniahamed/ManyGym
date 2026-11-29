@@ -107,8 +107,8 @@ class ConversationMessagesView(APIView):
             conversation=conv,
             sender_user=request.user,
             sender_type=data.get("sender_type", MessageSenderTypeEnum.USER),
-            ciphertext=data["ciphertext"],
-            nonce=data["nonce"],
+            ciphertext=data.get("ciphertext", ""),
+            nonce=data.get("nonce", ""),
             ephemeral_public_key=data.get("ephemeral_public_key", ""),
             recipient_key_fingerprint=data.get("recipient_key_fingerprint", ""),
             sender_device_id=data.get("sender_device_id", ""),
@@ -116,6 +116,7 @@ class ConversationMessagesView(APIView):
             sender_gym=sender_gym,
             search_tokens=data.get("search_tokens", []),
             shared_search_tokens=data.get("shared_search_tokens", []),
+            plaintext=data.get("message") or data.get("plaintext") or "",
         )
 
         out_serializer = EncryptedMessageSerializer(msg)
@@ -201,6 +202,7 @@ class ChatHistorySearchView(APIView):
         parameters=[
             OpenApiParameter(name="token", description="Single blinded HMAC-SHA256 keyword token", required=False, type=str),
             OpenApiParameter(name="tokens", description="Comma-separated blinded HMAC-SHA256 keyword tokens", required=False, type=str),
+            OpenApiParameter(name="q", description="Plaintext keyword search for non-E2EE Gym conversations", required=False, type=str),
             OpenApiParameter(name="match_mode", description="'all' (default) or 'any'", required=False, type=str),
             OpenApiParameter(name="conversation_id", description="Optional conversation UUID to search within", required=False, type=str),
             OpenApiParameter(name="gym_id", description="Optional Gym context UUID", required=False, type=str),
@@ -222,6 +224,7 @@ class ChatHistorySearchView(APIView):
 
         payload = {
             "tokens": tokens,
+            "q": request.query_params.get("q") or request.query_params.get("query") or "",
             "match_mode": request.query_params.get("match_mode", "all"),
             "conversation_id": request.query_params.get("conversation_id") or None,
             "gym_id": request.query_params.get("gym_id") or None,
@@ -243,7 +246,8 @@ class ChatHistorySearchView(APIView):
         gym = resolve_gym_context(request)
         result = search_chat_history(
             user=request.user,
-            tokens=data["tokens"],
+            tokens=data.get("tokens", []),
+            query=data.get("q", ""),
             gym=gym,
             conversation_id=str(data["conversation_id"]) if data.get("conversation_id") else None,
             match_mode=data.get("match_mode", "all"),
@@ -257,7 +261,7 @@ class ChatHistorySearchView(APIView):
         summary="Search E2EE Chat History (POST)",
         description=(
             "Searches across all accessible conversations using blinded HMAC-SHA256 keyword token(s) "
-            "and returns matching chats grouped with their matched encrypted messages (WhatsApp-style)."
+            "or plaintext 'q' (for non-E2EE Gym conversations) and returns matching chats grouped (WhatsApp-style)."
         ),
         request=ChatHistorySearchSerializer,
         responses={200: OpenApiResponse(description="Grouped chat search results.")},
@@ -270,7 +274,8 @@ class ChatHistorySearchView(APIView):
         gym = resolve_gym_context(request)
         result = search_chat_history(
             user=request.user,
-            tokens=data["tokens"],
+            tokens=data.get("tokens", []),
+            query=data.get("q", ""),
             gym=gym,
             conversation_id=str(data["conversation_id"]) if data.get("conversation_id") else None,
             match_mode=data.get("match_mode", "all"),

@@ -10,10 +10,77 @@ from common.enums import GenderEnum, SocialPlatformEnum
 from common.exceptions import DomainValidationError, ResourceNotFoundError
 
 
+def _resolve_profile_media_field(
+    data: Dict[str, Any],
+    file_keys: tuple[str, ...],
+    url_keys: tuple[str, ...],
+    subfolder: str,
+    max_dims: tuple[int, int],
+    thumb_dims: tuple[int, int],
+) -> tuple[bool, Optional[str]]:
+    """
+    Checks if any file or URL key is present in `data`, optimizes the image via MediaOptimizerService,
+    and returns (was_provided, resolved_url).
+    """
+    file_present = any(k in data for k in file_keys)
+    url_present = any(k in data for k in url_keys)
+    if not file_present and not url_present:
+        return False, None
+
+    file_obj = None
+    for k in file_keys:
+        val = data.pop(k, None)
+        if val is not None and file_obj is None:
+            file_obj = val
+
+    url_val = None
+    for k in url_keys:
+        val = data.pop(k, None)
+        if val is not None and url_val is None:
+            url_val = val
+
+    from common.media import MediaOptimizerService
+    resolved = MediaOptimizerService.process_image_upload(
+        file=file_obj,
+        url=url_val,
+        subfolder=subfolder,
+        max_dims=max_dims,
+        thumb_dims=thumb_dims,
+    )
+    if resolved is not None or file_obj is not None or url_val is not None:
+        return True, resolved
+    return False, None
+
+
+def _apply_profile_media_updates(profile: UserProfile, data: Dict[str, Any]) -> None:
+    """Applies avatar/profile_picture and cover_photo updates to a UserProfile instance."""
+    avatar_changed, resolved_avatar = _resolve_profile_media_field(
+        data=data,
+        file_keys=("avatar", "profile_picture"),
+        url_keys=("avatar_url", "profile_picture_url"),
+        subfolder="avatars",
+        max_dims=(400, 400),
+        thumb_dims=(150, 150),
+    )
+    if avatar_changed:
+        profile.avatar_url = resolved_avatar
+
+    cover_changed, resolved_cover = _resolve_profile_media_field(
+        data=data,
+        file_keys=("cover_photo",),
+        url_keys=("cover_photo_url",),
+        subfolder="users/covers",
+        max_dims=(1920, 1080),
+        thumb_dims=(400, 225),
+    )
+    if cover_changed:
+        profile.cover_photo_url = resolved_cover
+
+
 @transaction.atomic
 def update_user_profile(user: User, **profile_data) -> User:
     """
-    Updates user personal info and UserProfile attributes.
+    Updates user personal info and UserProfile attributes (including avatar and cover photo).
     """
     user_fields = ["first_name", "last_name", "phone"]
     for field in user_fields:
@@ -22,20 +89,7 @@ def update_user_profile(user: User, **profile_data) -> User:
     user.save()
 
     profile, _ = UserProfile.objects.get_or_create(user=user)
-
-    if "avatar" in profile_data or "avatar_url" in profile_data:
-        from common.media import MediaOptimizerService
-        avatar_file = profile_data.pop("avatar", None)
-        avatar_url = profile_data.pop("avatar_url", None)
-        resolved_avatar = MediaOptimizerService.process_image_upload(
-            file=avatar_file,
-            url=avatar_url,
-            subfolder="avatars",
-            max_dims=(400, 400),
-            thumb_dims=(150, 150),
-        )
-        if resolved_avatar is not None or avatar_file is not None or avatar_url is not None:
-            profile.avatar_url = resolved_avatar
+    _apply_profile_media_updates(profile, profile_data)
 
     # Address / Current Address mapping
     if "current_address" in profile_data and profile_data["current_address"] is not None:
@@ -73,6 +127,36 @@ def update_user_profile(user: User, **profile_data) -> User:
 
 
 @transaction.atomic
+def update_user_profile_media(user: User, **media_data) -> UserProfile:
+    """Updates the user's profile picture (avatar) and/or cover photo."""
+    profile, _ = UserProfile.objects.get_or_create(user=user)
+    _apply_profile_media_updates(profile, media_data)
+    profile.save()
+    user.profile = profile
+    return profile
+
+
+@transaction.atomic
+def delete_user_profile_media(user: User, media_type: str = "all") -> UserProfile:
+    """Clears the user's avatar, cover photo, or both."""
+    normalized = (media_type or "all").strip().lower()
+    if normalized not in ("avatar", "profile_picture", "cover_photo", "all"):
+        raise DomainValidationError("Invalid media type. Choose 'avatar', 'profile_picture', 'cover_photo', or 'all'.")
+
+    profile, _ = UserProfile.objects.get_or_create(user=user)
+    update_fields = ["updated_at"]
+    if normalized in ("avatar", "profile_picture", "all"):
+        profile.avatar_url = None
+        update_fields.append("avatar_url")
+    if normalized in ("cover_photo", "all"):
+        profile.cover_photo_url = None
+        update_fields.append("cover_photo_url")
+    profile.save(update_fields=update_fields)
+    user.profile = profile
+    return profile
+
+
+@transaction.atomic
 def update_user_about(user: User, **about_data) -> User:
     """
     Updates the Public Profile -> About sections for the given user:
@@ -83,6 +167,7 @@ def update_user_about(user: User, **about_data) -> User:
     5. Details about you (about_you <= 320 chars, favourite_quote <= 160 chars)
     """
     profile, _ = UserProfile.objects.get_or_create(user=user)
+    _apply_profile_media_updates(profile, about_data)
 
     # Flatten nested structures if passed under section dictionaries
     personal_details = about_data.pop("personal_details", {}) or {}

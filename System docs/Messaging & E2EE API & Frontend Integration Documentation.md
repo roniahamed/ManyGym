@@ -212,23 +212,16 @@
 ```json
 {
   "gym_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "devices": [
-    {
-      "device_id": "gym-front-desk-01",
-      "device_name": "Reception iPad",
-      "algorithm": "x25519",
-      "identity_key": "Z3ltX2lkZW50aXR5X2tleQ==",
-      "signed_prekey": "Z3ltX3NpZ25lZF9wcmVrZXk=",
-      "signed_prekey_signature": "Z3ltX3NpZw==",
-      "one_time_prekeys": []
-    }
-  ]
+  "devices": []
 }
 ```
 
 ---
 
-## 4. Messenger-Style 5-Digit Recovery Code Backup & New Device Restore
+## 4. Messenger-Style 5-Digit Recovery Code Backup & New Device Restore (Personal Profile Only)
+
+- **Personal Profiles (`user_to_user`)** use End-to-End Encryption with a 5-digit numeric recovery code (`UserE2EEBackup`).
+- **Gym Profiles (`user_to_gym`, `gym_to_gym`)** do **not** require End-to-End Encryption or recovery codes. Authorized Gym owners and staff access Gym chat history directly from any device using standard `message` payloads. Passing `gym_id` / `X-Gym-Context` to `/keys/backup/*` returns `400 Bad Request`.
 
 ### 4.1. Get E2EE Backup Status
 
@@ -884,7 +877,9 @@ Returns the same single Conversation object structure as `GET /api/v1/messaging/
 | `sender_gym_id` | `string (uuid) \| null` | Sender gym UUID. |
 | `sender_gym_name` | `string \| null` | Sender gym name. |
 | `sender_device_id` | `string` | Originating device identifier. |
-| `ciphertext` | `string` | Base64 encrypted message payload. |
+| `is_encrypted` | `boolean` | `true` for Personal E2EE chats; `false` for non-E2EE Gym chats. |
+| `message` | `string \| null` | Plaintext message body when `is_encrypted` is `false`; `null` when `is_encrypted` is `true`. |
+| `ciphertext` | `string` | Base64 encrypted message payload (`""` when `is_encrypted` is `false`). |
 | `nonce` | `string` | Base64 nonce/IV. |
 | `ephemeral_public_key` | `string` | Base64 ephemeral X25519 public key. |
 | `recipient_key_fingerprint` | `string` | Public key fingerprint used. |
@@ -940,8 +935,10 @@ Returns the same single Conversation object structure as `GET /api/v1/messaging/
 
 | Field | Type | Required | Constraints / Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `ciphertext` | `string` | Yes | Strict string, non-blank | Base64 encrypted message payload. |
-| `nonce` | `string` | Yes | Strict string, max `255` chars, non-blank | Base64 nonce/IV. |
+| `message` | `string` | Conditional | Strict string, non-blank for non-E2EE Gym chats | Plaintext message body (allowed only for `user_to_gym` / `gym_to_gym`). |
+| `plaintext` | `string` | No | Strict string, default `""` | Alias for `message`. |
+| `ciphertext` | `string` | Conditional | Strict string, required for Personal `user_to_user` chats | Base64 encrypted message payload. |
+| `nonce` | `string` | Conditional | Strict string, max `255` chars, required for Personal `user_to_user` chats | Base64 nonce/IV. |
 | `ephemeral_public_key` | `string` | No | Strict string, default `""` | Base64 ephemeral X25519 public key. |
 | `recipient_key_fingerprint` | `string` | No | Strict string, default `""` | Target key fingerprint. |
 | `sender_device_id` | `string` | No | Strict string, max `100` chars, default `""` | Sender device ID. |
@@ -1025,8 +1022,9 @@ Returns the created EncryptedMessage object structure shown in Section 7.1.
 
 | Parameter | Type | Required | Constraints / Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `token` | `string` | Conditional | `1`–`128` chars | Single blinded HMAC-SHA256 keyword token. |
-| `tokens` | `string` | Conditional | Comma-separated or repeated params, `1`–`20` tokens | Multiple blinded keyword tokens. |
+| `token` | `string` | Conditional | `1`–`128` chars | Single blinded HMAC-SHA256 keyword token (Personal E2EE). |
+| `tokens` | `string` | Conditional | Comma-separated or repeated params, `1`–`20` tokens | Multiple blinded keyword tokens (Personal E2EE). |
+| `q` | `string` | Conditional | Max `255` chars | Plaintext keyword search for non-E2EE Gym conversations. |
 | `match_mode` | `string` | No | `"all"` or `"any"`, default `"all"` | `"all"` matches messages with every token; `"any"` matches any token. |
 | `conversation_id` | `string (uuid)` | No | Valid Conversation UUID | Restrict search to one conversation. |
 | `gym_id` | `string (uuid)` | No | Valid Gym UUID | Optional Gym context UUID. |

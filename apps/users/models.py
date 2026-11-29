@@ -87,6 +87,7 @@ class UserProfile(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="profile")
     avatar_url = models.CharField(max_length=1000, blank=True, null=True)
+    cover_photo_url = models.CharField(max_length=1000, blank=True, null=True)
     address = models.CharField(max_length=500, blank=True, null=True)
     home_town = models.CharField(max_length=255, blank=True, null=True)
     city = models.CharField(max_length=100, blank=True, null=True)

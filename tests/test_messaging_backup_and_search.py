@@ -7,6 +7,8 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from apps.users.models import User, UserFollow, UserBlockedUser, UserProfile
+from apps.gyms.services import create_gym
+from apps.access_control.models import GymStaffAssignment, Role
 from apps.authentication.services import issue_context_token
 from apps.messaging.crypto import (
     generate_x25519_keypair,
@@ -22,7 +24,7 @@ from apps.messaging.crypto import (
 )
 from apps.messaging.models import UserDeviceKey, UserE2EEBackup, MessageSearchToken
 from apps.messaging.services import get_or_create_user_to_user_conversation, send_encrypted_message
-from common.enums import TokenContextType, MessageSenderTypeEnum, UserAudienceMessagingEnum
+from common.enums import TokenContextType, MessageSenderTypeEnum, StaffStatus, UserAudienceMessagingEnum
 
 
 @pytest.fixture
@@ -499,6 +501,76 @@ class TestMessengerStyleE2EEBackupAndRestore:
             nonce_b64=hist.data[0]["nonce"],
         )
         assert decrypted == "New device recovery test message!"
+
+    def test_gym_chat_is_non_e2ee_and_personal_chat_enforces_e2ee(
+        self, alice, bob, charlie, alice_client, bob_client, charlie_client
+    ):
+        UserFollow.objects.create(follower=alice, followed_user=bob)
+        gym = create_gym(owner_user=alice, name="Iron Temple Gym")
+
+        # 1. E2EE backup endpoints reject gym context (Personal profiles only)
+        assert alice_client.get(f"/api/v1/messaging/keys/backup/status/?gym_id={gym.id}").status_code == status.HTTP_400_BAD_REQUEST
+        assert alice_client.post(
+            "/api/v1/messaging/keys/backup/",
+            {"recovery_code": "12345"},
+            HTTP_X_GYM_CONTEXT=str(gym.id),
+            format="json",
+        ).status_code == status.HTTP_400_BAD_REQUEST
+
+        # 2. Personal user_to_user chat REJECTS plaintext message without ciphertext/nonce
+        u2u_conv = get_or_create_user_to_user_conversation(alice, bob)
+        u2u_plain_res = alice_client.post(
+            f"/api/v1/messaging/conversations/{u2u_conv.id}/messages/",
+            {"message": "Unencrypted personal chat should fail"},
+            format="json",
+        )
+        assert u2u_plain_res.status_code == status.HTTP_400_BAD_REQUEST
+
+        # 3. User-to-Gym chat works in plain text WITHOUT any E2EE keys or recovery code
+        conv_res = bob_client.post(
+            "/api/v1/messaging/conversations/",
+            {"conversation_type": "user_to_gym", "target_gym_id": str(gym.id)},
+            format="json",
+        )
+        assert conv_res.status_code == status.HTTP_201_CREATED
+        conv_id = conv_res.data["id"]
+
+        msg_res = bob_client.post(
+            f"/api/v1/messaging/conversations/{conv_id}/messages/",
+            {"message": "Hi, what are your morning yoga timings?"},
+            format="json",
+        )
+        assert msg_res.status_code == status.HTTP_201_CREATED
+        assert msg_res.data["is_encrypted"] is False
+        assert msg_res.data["message"] == "Hi, what are your morning yoga timings?"
+
+        # 4. Active Gym Staff (Charlie) reads and replies from any device with no E2EE key/PIN needed
+        role, _ = Role.objects.get_or_create(gym=gym, name="Receptionist", slug="receptionist")
+        GymStaffAssignment.objects.create(gym=gym, user=charlie, role=role, status=StaffStatus.ACTIVE)
+
+        hist_res = charlie_client.get(f"/api/v1/messaging/conversations/{conv_id}/messages/?gym_id={gym.id}")
+        assert hist_res.status_code == status.HTTP_200_OK
+        assert hist_res.data[0]["is_encrypted"] is False
+        assert hist_res.data[0]["message"] == "Hi, what are your morning yoga timings?"
+
+        reply_res = charlie_client.post(
+            f"/api/v1/messaging/conversations/{conv_id}/messages/?gym_id={gym.id}",
+            {
+                "sender_type": "gym",
+                "sender_gym_id": str(gym.id),
+                "message": "Morning yoga starts at 7:00 AM daily!",
+            },
+            format="json",
+        )
+        assert reply_res.status_code == status.HTTP_201_CREATED
+        assert reply_res.data["is_encrypted"] is False
+        assert reply_res.data["message"] == "Morning yoga starts at 7:00 AM daily!"
+
+        # 5. Gym plaintext keyword search works via ?q=
+        gym_search = charlie_client.get(f"/api/v1/messaging/messages/search/?q=yoga&gym_id={gym.id}")
+        assert gym_search.status_code == status.HTTP_200_OK
+        assert gym_search.data["total_conversations"] == 1
+        assert gym_search.data["total_matches"] == 2
 
 
 @pytest.mark.django_db

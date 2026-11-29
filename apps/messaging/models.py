@@ -245,9 +245,19 @@ class EncryptedMessage(TimeStampedModel):
     )
     sender_device_id = models.CharField(max_length=100, blank=True, default="")
 
-    # End-to-End Encryption payload
-    ciphertext = models.TextField(help_text="Base64 ciphertext of the encrypted message")
-    nonce = models.CharField(max_length=255, help_text="Base64 initialization vector / nonce")
+    # End-to-End Encryption / Message Payload
+    is_encrypted = models.BooleanField(
+        default=True,
+        db_index=True,
+        help_text="True for Personal E2EE chats; False for non-E2EE Gym conversations.",
+    )
+    plaintext = models.TextField(
+        blank=True,
+        default="",
+        help_text="Message body for non-E2EE Gym conversations. Always empty for Personal E2EE chats.",
+    )
+    ciphertext = models.TextField(blank=True, default="", help_text="Base64 ciphertext of the encrypted message")
+    nonce = models.CharField(max_length=255, blank=True, default="", help_text="Base64 initialization vector / nonce")
     ephemeral_public_key = models.TextField(
         blank=True,
         default="",
@@ -332,9 +342,8 @@ class MessageDeliveryReceipt(TimeStampedModel):
 
 class UserE2EEBackup(TimeStampedModel):
     """
-    Messenger-style password/PIN-protected encrypted E2EE key backup.
-    Enables a user to restore their Master E2EE Identity & Search keys on new devices
-    to decrypt historical conversations without exposing plaintext keys or codes to the server.
+    Messenger-style 5-digit recovery code / password-protected E2EE key backup for Personal profiles.
+    Gym profiles do not use E2EE recovery codes.
     """
     SECRET_TYPE_PIN = "pin"
     SECRET_TYPE_PASSPHRASE = "passphrase"
