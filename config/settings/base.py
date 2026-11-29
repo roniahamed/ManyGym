@@ -53,6 +53,7 @@ LOCAL_APPS = [
     "apps.members",
     "apps.leads",
     "apps.routines",
+    "apps.diet_plans",
     "apps.posts",
     "apps.stories",
     "apps.reports",

@@ -392,6 +392,7 @@ class AdminLogCategory(models.TextChoices):
     MEMBER_REQUESTS = "member_requests", "Member Requests"
     MEMBERSHIP_PLANS = "membership_plans", "Membership Plans"
     ROUTINES = "routines", "Routine Templates"
+    DIET_PLANS = "diet_plans", "Diet Plans"
     LEADS = "leads", "Leads"
     GENERAL = "general", "General"
 
@@ -457,6 +458,14 @@ class AdminLogActionType(models.TextChoices):
     UPDATE_ROUTINE = "update_routine", "Update a routine template"
     DELETE_ROUTINE = "delete_routine", "Delete a routine template"
     ASSIGN_ROUTINE = "assign_routine", "Assigned routine to member"
+
+    # Diet Plans & Member Assignments
+    CREATE_DIET_PLAN = "create_diet_plan", "Create a diet plan"
+    UPDATE_DIET_PLAN = "update_diet_plan", "Update a diet plan"
+    PUBLISH_DIET_PLAN = "publish_diet_plan", "Publish a diet plan"
+    DELETE_DIET_PLAN = "delete_diet_plan", "Delete a diet plan"
+    ASSIGN_DIET_PLAN = "assign_diet_plan", "Assigned diet plan to member"
+    END_DIET_PLAN_ASSIGNMENT = "end_diet_plan_assignment", "Ended member diet plan assignment"
 
     # Leads CRM
     CREATE_LEAD = "create_lead", "Create a lead"
