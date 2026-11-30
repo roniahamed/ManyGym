@@ -856,13 +856,13 @@ class TestUserAboutBusinessLogicAndStateTransitions:
         res_bob = bob_client.get("/api/v1/users/profile/about/")
         assert res_bob.status_code == status.HTTP_200_OK
 
-    def test_blocked_target_user_returns_403(self, alice_client, user_bob):
-        # Bob blocks Alice
+    def test_blocked_target_user_returns_404(self, alice_client, user_bob):
+        # Bob blocks Alice -> View Profile shows broken page link (404 Not Found)
         UserBlockedUser.objects.create(blocker=user_bob, blocked_user=alice_client.handler._force_user or User.objects.get(email="alice.about.qa@manygym.com"))
 
         res = alice_client.get(f"/api/v1/users/{user_bob.id}/profile/about/")
-        assert res.status_code == status.HTTP_403_FORBIDDEN
-        assert "blocked" in res.json()["message"].lower()
+        assert res.status_code == status.HTTP_404_NOT_FOUND
+        assert "not available" in res.json()["message"].lower() or "isn't available" in res.json()["message"].lower()
 
     def test_private_target_user_visibility_lifecycle(self, alice_client, user_alice, user_bob):
         user_bob.profile.is_private = True
