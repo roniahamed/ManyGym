@@ -331,7 +331,7 @@ class TestUserPublicAbout:
         UserBlockedUser.objects.create(blocker=target, blocked_user=viewer)
 
         res = client_viewer.get(f"/api/v1/users/{target.id}/profile/about/")
-        assert res.status_code == status.HTTP_403_FORBIDDEN
+        assert res.status_code == status.HTTP_404_NOT_FOUND
 
     def test_get_public_user_about_private_unfollowed(self, auth_client_factory):
         client_viewer, viewer = auth_client_factory()

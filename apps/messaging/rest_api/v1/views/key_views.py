@@ -12,6 +12,8 @@ from apps.messaging.rest_api.v1.serializers import (
     UserE2EEBackupSetSerializer,
     UserE2EEBackupRestoreSerializer,
     UserE2EEBackupChangeCodeSerializer,
+    UserPinCodeVerifyResetOTPSerializer,
+    UserPinCodeResetSerializer,
 )
 from apps.messaging.selectors import (
     get_gym_public_key_bundle,
@@ -27,12 +29,20 @@ from apps.messaging.services import (
     restore_user_e2ee_backup,
     change_user_e2ee_backup_secret,
     delete_user_e2ee_backup,
+    request_pin_code_reset,
+    verify_pin_code_reset_otp,
+    reset_pin_code_with_otp,
+)
+from apps.messaging.services.backup_services import (
+    PIN_SESSION_LIFETIME_DAYS,
+    extract_raw_bearer_token,
+    resolve_pin_session_key,
 )
 from common.exceptions import DomainValidationError, ResourceNotFoundError
 
 
 def _assert_personal_e2ee_only(request) -> None:
-    """Rejects gym context on E2EE backup endpoints since only Personal profiles use E2EE."""
+    """Rejects gym context on E2EE Pin Code endpoints since only Personal profiles use E2EE."""
     has_gym_param = bool(
         request.query_params.get("gym_id")
         or getattr(request, "gym_id", None)
@@ -40,7 +50,7 @@ def _assert_personal_e2ee_only(request) -> None:
     )
     if has_gym_param:
         raise DomainValidationError(
-            "End-to-end encryption and recovery code backups are only enabled for Personal profiles, not Gym profiles."
+            "End-to-end encryption and Pin Code backups are only enabled for Personal profiles, not Gym profiles."
         )
 
 
@@ -179,37 +189,37 @@ class GymPublicKeyBundleView(APIView):
 
 class UserE2EEBackupStatusView(APIView):
     """
-    Returns whether the Personal user has a Messenger-style 5-digit recovery code E2EE backup configured,
-    along with KDF parameters and brute-force lockout status. (Personal profiles only.)
+    Returns whether the Personal user has a 5-digit Pin Code E2EE backup configured,
+    along with 7-day session status, KDF parameters, and brute-force lockout status.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Get Personal E2EE Backup Status",
-        description="Checks whether a 5-digit recovery code E2EE key backup exists for the personal user.",
-        responses={200: OpenApiResponse(description="Backup status retrieved.")},
+        summary="Get Personal E2EE Pin Code Status",
+        description="Checks whether a 5-digit Pin Code E2EE backup exists and whether the 7-day Pin Code session is active.",
+        responses={200: OpenApiResponse(description="Pin Code status retrieved.")},
     )
     def get(self, request):
         _assert_personal_e2ee_only(request)
-        status_data = get_user_e2ee_backup_status(request.user)
+        status_data = get_user_e2ee_backup_status(request.user, request=request)
         return Response(status_data, status=status.HTTP_200_OK)
 
 
 class UserE2EEBackupView(APIView):
     """
-    Manages the Personal user's Messenger-style 5-digit recovery code E2EE key backup.
+    Manages the Personal user's 5-digit Pin Code E2EE key backup (set once).
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Fetch Personal E2EE Backup Metadata",
+        summary="Fetch Personal E2EE Pin Code Metadata",
         description=(
-            "Fetches the user's E2EE backup parameters. If auth_proof gating is enabled, "
-            "the encrypted_key_bundle is withheld until POST /keys/backup/restore/ verifies the recovery code."
+            "Fetches the user's Pin Code E2EE backup parameters. If auth_proof gating is enabled, "
+            "the encrypted_key_bundle is withheld until POST /keys/backup/restore/ (or verify-pin/) verifies the Pin Code."
         ),
-        responses={200: OpenApiResponse(description="E2EE backup fetched.")},
+        responses={200: OpenApiResponse(description="Pin Code backup fetched.")},
     )
     def get(self, request):
         _assert_personal_e2ee_only(request)
@@ -238,16 +248,22 @@ class UserE2EEBackupView(APIView):
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Set / Update Personal 5-Digit E2EE Recovery Code",
-        description="Configures a 5-digit numeric recovery code for Personal E2EE message recovery.",
+        summary="Set Personal 5-Digit Pin Code (Set Once)",
+        description="Configures a 5-digit numeric Pin Code for Personal E2EE messaging. Can only be set once.",
         request=UserE2EEBackupSetSerializer,
-        responses={200: OpenApiResponse(description="E2EE backup saved successfully.")},
+        responses={200: OpenApiResponse(description="Pin Code configured successfully.")},
     )
     def post(self, request):
         _assert_personal_e2ee_only(request)
         serializer = UserE2EEBackupSetSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        session_key, resolved_dev_id = resolve_pin_session_key(
+            request=request,
+            device_id=data.get("device_id", ""),
+        )
+        raw_token = extract_raw_bearer_token(request)
 
         backup = set_user_e2ee_backup(
             user=request.user,
@@ -260,16 +276,20 @@ class UserE2EEBackupView(APIView):
             cipher_algorithm=data.get("cipher_algorithm", "chacha20_poly1305"),
             secret_type=data.get("secret_type", "pin"),
             auth_proof=data.get("auth_proof", ""),
+            pin_code=data.get("pin_code", ""),
             recovery_code=data.get("recovery_code", ""),
             pin_length=data.get("pin_length", 5),
             recovery_encrypted_bundle=data.get("recovery_encrypted_bundle", ""),
             recovery_nonce=data.get("recovery_nonce", ""),
             recovery_salt=data.get("recovery_salt", ""),
             max_attempts=data.get("max_attempts", 10),
+            session_key=session_key,
+            device_id=resolved_dev_id,
+            raw_token=raw_token,
         )
         return Response(
             {
-                "message": "E2EE key backup configured successfully.",
+                "message": "Pin Code configured successfully.",
                 "backup_public_key": backup.backup_public_key,
                 "backup_key_fingerprint": backup.backup_key_fingerprint,
                 "secret_type": backup.secret_type,
@@ -278,6 +298,8 @@ class UserE2EEBackupView(APIView):
                 "requires_auth_proof": bool(backup.verifier_hash),
                 "has_recovery_bundle": bool(backup.recovery_encrypted_bundle),
                 "is_active": backup.is_active,
+                "pin_session_active": True,
+                "pin_session_lifetime_days": PIN_SESSION_LIFETIME_DAYS,
             },
             status=status.HTTP_200_OK,
         )
@@ -287,28 +309,29 @@ class UserE2EEBackupView(APIView):
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Delete Personal E2EE Backup",
-        description="Deletes the authenticated user's E2EE key backup.",
-        responses={200: OpenApiResponse(description="E2EE backup deleted.")},
+        summary="Delete Personal E2EE Pin Code Backup",
+        description="Deletes the authenticated user's Pin Code E2EE key backup.",
+        responses={200: OpenApiResponse(description="Pin Code backup deleted.")},
     )
     def delete(self, request):
         _assert_personal_e2ee_only(request)
         delete_user_e2ee_backup(request.user)
-        return Response({"message": "E2EE key backup deleted successfully."}, status=status.HTTP_200_OK)
+        return Response({"message": "Pin Code backup deleted successfully."}, status=status.HTTP_200_OK)
 
 
 class UserE2EEBackupRestoreView(APIView):
     """
-    Restores the Personal user's E2EE backup on a new device using their 5-digit recovery code / auth_proof.
+    Verifies the Personal user's 5-digit Pin Code (or auth_proof), activates a 7-day Pin Code session,
+    unlocks all pending incoming messages, and returns restored E2EE keys.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Restore Personal E2EE Backup on New Device",
-        description="Verifies backup recovery code / proof and returns restored keys.",
+        summary="Verify Pin Code / Restore E2EE Backup (7-Day Session)",
+        description="Verifies Pin Code / proof, activates a 7-day session for this device/token, and returns restored keys.",
         request=UserE2EEBackupRestoreSerializer,
-        responses={200: OpenApiResponse(description="Backup restored successfully.")},
+        responses={200: OpenApiResponse(description="Pin Code verified and backup restored successfully.")},
     )
     def post(self, request):
         _assert_personal_e2ee_only(request)
@@ -316,22 +339,32 @@ class UserE2EEBackupRestoreView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        session_key, resolved_dev_id = resolve_pin_session_key(
+            request=request,
+            device_id=data.get("device_id", ""),
+        )
+        raw_token = extract_raw_bearer_token(request)
+
         result = restore_user_e2ee_backup(
             user=request.user,
             auth_proof=data.get("auth_proof", ""),
+            pin_code=data.get("pin_code", ""),
             recovery_code=data.get("recovery_code", ""),
             success=data.get("success"),
             use_recovery=data.get("use_recovery", False),
-            device_id=data.get("device_id", ""),
+            device_id=resolved_dev_id or data.get("device_id", ""),
             device_name=data.get("device_name", ""),
             identity_key=data.get("identity_key", ""),
             signed_prekey=data.get("signed_prekey", ""),
             signed_prekey_signature=data.get("signed_prekey_signature", ""),
             one_time_prekeys=data.get("one_time_prekeys", []),
+            session_key=session_key,
+            raw_token=raw_token,
         )
         backup = result["backup"]
         device_key = result["device_key"]
         restored_keys = result.get("restored_keys")
+        pin_session = result.get("pin_session")
 
         if result["mode"] == "recovery":
             return Response(
@@ -352,7 +385,7 @@ class UserE2EEBackupRestoreView(APIView):
             )
 
         response_payload = {
-            "message": "E2EE key backup restored successfully.",
+            "message": "Pin Code verified and E2EE backup restored successfully.",
             "mode": "secret",
             "encrypted_key_bundle": backup.encrypted_key_bundle,
             "nonce": backup.nonce,
@@ -366,6 +399,9 @@ class UserE2EEBackupRestoreView(APIView):
             "backup_key_fingerprint": backup.backup_key_fingerprint,
             "key_version": backup.key_version,
             "last_restored_at": backup.last_restored_at,
+            "pin_session_active": True,
+            "pin_session_expires_at": pin_session.expires_at if pin_session else None,
+            "pin_session_lifetime_days": PIN_SESSION_LIFETIME_DAYS,
             "registered_device": (
                 {
                     "device_id": device_key.device_id,
@@ -385,44 +421,118 @@ class UserE2EEBackupRestoreView(APIView):
 
 class UserE2EEBackupChangeCodeView(APIView):
     """
-    Changes the 5-digit recovery code / password protecting the Personal user's E2EE key backup.
+    Disabled: Pin Code can only be set once. Use Forgot Pin Code (Mail OTP) to reset.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Change Personal 5-Digit E2EE Recovery Code",
+        summary="Change Pin Code (Disabled - Use Forgot Pin Code Mail OTP)",
         request=UserE2EEBackupChangeCodeSerializer,
-        responses={200: OpenApiResponse(description="E2EE backup code updated successfully.")},
+        responses={400: OpenApiResponse(description="Pin Code can only be set once. Use Forgot Pin Code.")},
     )
     def post(self, request):
         _assert_personal_e2ee_only(request)
-        serializer = UserE2EEBackupChangeCodeSerializer(data=request.data)
+        change_user_e2ee_backup_secret()
+
+
+class UserPinCodeForgotView(APIView):
+    """
+    Initiates Forgot Pin Code reset by dispatching a 6-digit OTP to the user's email address.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Messaging"],
+        summary="Forgot Pin Code (Send Mail OTP)",
+        description="Sends a 6-digit Mail OTP to the authenticated user's email to reset their Pin Code.",
+        responses={200: OpenApiResponse(description="Pin Code reset OTP sent via email.")},
+    )
+    def post(self, request):
+        _assert_personal_e2ee_only(request)
+        result = request_pin_code_reset(request.user)
+        return Response(result, status=status.HTTP_200_OK)
+
+
+class UserPinCodeVerifyResetOTPView(APIView):
+    """
+    Verifies the Mail OTP for Forgot Pin Code before submitting the new Pin Code.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Messaging"],
+        summary="Verify Pin Code Reset Mail OTP",
+        request=UserPinCodeVerifyResetOTPSerializer,
+        responses={200: OpenApiResponse(description="OTP verified successfully.")},
+    )
+    def post(self, request):
+        _assert_personal_e2ee_only(request)
+        serializer = UserPinCodeVerifyResetOTPSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        verify_pin_code_reset_otp(
+            request.user,
+            otp_code=serializer.validated_data["otp_code"],
+            consume=False,
+        )
+        return Response({"message": "OTP verified successfully.", "verified": True}, status=status.HTTP_200_OK)
+
+
+class UserPinCodeResetView(APIView):
+    """
+    Resets the user's 5-digit Pin Code after verifying Mail OTP, and starts a new 7-day session.
+    """
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        tags=["Messaging"],
+        summary="Reset Pin Code with Mail OTP",
+        request=UserPinCodeResetSerializer,
+        responses={200: OpenApiResponse(description="Pin Code reset successfully.")},
+    )
+    def post(self, request):
+        _assert_personal_e2ee_only(request)
+        serializer = UserPinCodeResetSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        backup = change_user_e2ee_backup_secret(
+        session_key, resolved_dev_id = resolve_pin_session_key(
+            request=request,
+            device_id=data.get("device_id", ""),
+        )
+        raw_token = extract_raw_bearer_token(request)
+
+        new_pin = data.get("new_pin_code") or data.get("pin_code") or ""
+        result = reset_pin_code_with_otp(
             user=request.user,
-            current_auth_proof=data.get("current_auth_proof", ""),
-            current_recovery_code=data.get("current_recovery_code", ""),
-            new_recovery_code=data.get("new_recovery_code", ""),
+            otp_code=data["otp_code"],
+            new_pin_code=new_pin,
+            backup_public_key=data.get("backup_public_key", ""),
             encrypted_key_bundle=data.get("encrypted_key_bundle", ""),
             nonce=data.get("nonce", ""),
             salt=data.get("salt", ""),
-            new_auth_proof=data.get("new_auth_proof", ""),
             kdf_algorithm=data.get("kdf_algorithm", "pbkdf2_sha256"),
             kdf_iterations=data.get("kdf_iterations", 310000),
             cipher_algorithm=data.get("cipher_algorithm", "chacha20_poly1305"),
-            secret_type=data.get("secret_type"),
-            backup_public_key=data.get("backup_public_key") or None,
+            auth_proof=data.get("auth_proof", ""),
+            session_key=session_key,
+            device_id=resolved_dev_id,
+            raw_token=raw_token,
         )
+        backup = result["backup"]
+        pin_session = result["pin_session"]
+
         return Response(
             {
-                "message": "E2EE backup PIN/password updated successfully.",
+                "message": "Pin Code reset successfully.",
                 "key_version": backup.key_version,
                 "secret_type": backup.secret_type,
                 "pin_length": backup.pin_length,
+                "backup_public_key": backup.backup_public_key,
                 "backup_key_fingerprint": backup.backup_key_fingerprint,
+                "pin_session_active": True,
+                "pin_session_expires_at": pin_session.expires_at if pin_session else None,
+                "pin_session_lifetime_days": PIN_SESSION_LIFETIME_DAYS,
             },
             status=status.HTTP_200_OK,
         )

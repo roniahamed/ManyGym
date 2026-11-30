@@ -6,6 +6,7 @@ from django.utils import timezone
 from common.models import TimeStampedModel
 from common.enums import (
     ConversationTypeEnum,
+    ConversationContainerEnum,
     MessageSenderTypeEnum,
     MessageDeliveryStatusEnum,
     KeyAlgorithmEnum,
@@ -196,6 +197,12 @@ class ConversationParticipant(TimeStampedModel):
     unread_count = models.PositiveIntegerField(default=0)
     is_muted = models.BooleanField(default=False)
     is_archived = models.BooleanField(default=False)
+    container = models.CharField(
+        max_length=20,
+        choices=ConversationContainerEnum.choices,
+        default=ConversationContainerEnum.INBOX,
+        db_index=True,
+    )
 
     class Meta:
         db_table = "messaging_participants"
@@ -204,6 +211,8 @@ class ConversationParticipant(TimeStampedModel):
         indexes = [
             models.Index(fields=["conversation", "user"]),
             models.Index(fields=["conversation", "gym"]),
+            models.Index(fields=["user", "container", "-updated_at"]),
+            models.Index(fields=["gym", "container", "-updated_at"]),
             models.Index(fields=["user", "-updated_at"]),
             models.Index(fields=["gym", "-updated_at"]),
         ]
@@ -281,6 +290,15 @@ class EncryptedMessage(TimeStampedModel):
         default=MessageDeliveryStatusEnum.SENT,
         db_index=True,
     )
+    hidden_for_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="hidden_incoming_messages",
+        db_index=True,
+        help_text="Recipient user for whom this message is hidden (e.g., due to message block or user block).",
+    )
     sent_at = models.DateTimeField(default=timezone.now, db_index=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
     read_at = models.DateTimeField(null=True, blank=True)
@@ -342,8 +360,8 @@ class MessageDeliveryReceipt(TimeStampedModel):
 
 class UserE2EEBackup(TimeStampedModel):
     """
-    Messenger-style 5-digit recovery code / password-protected E2EE key backup for Personal profiles.
-    Gym profiles do not use E2EE recovery codes.
+    Messenger-style 5-digit Pin Code / password-protected E2EE key backup for Personal profiles.
+    Gym profiles do not use E2EE Pin Codes.
     """
     SECRET_TYPE_PIN = "pin"
     SECRET_TYPE_PASSPHRASE = "passphrase"
@@ -381,7 +399,7 @@ class UserE2EEBackup(TimeStampedModel):
     )
     pin_length = models.PositiveSmallIntegerField(
         default=5,
-        help_text="Expected numeric recovery code length (5 digits by default, Messenger-style).",
+        help_text="Expected numeric Pin Code length (5 digits by default).",
     )
     verifier_hash = models.CharField(
         max_length=255,
@@ -465,3 +483,88 @@ class MessageSearchToken(TimeStampedModel):
 
     def __str__(self):
         return f"SearchToken({self.message_id} - {self.token_hash[:12]}...)"
+
+
+class UserPinSession(TimeStampedModel):
+    """
+    Tracks active 7-day E2EE Pin Code verification sessions per user and device/token.
+    Until a Pin Code session is activated (or after 7 days), E2EE personal messages are withheld.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="pin_sessions",
+    )
+    session_key = models.CharField(max_length=255, db_index=True)
+    device_id = models.CharField(max_length=100, blank=True, default="")
+    activated_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(db_index=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = "messaging_user_pin_sessions"
+        verbose_name = "User Pin Session"
+        verbose_name_plural = "User Pin Sessions"
+        unique_together = (("user", "session_key"),)
+        indexes = [
+            models.Index(fields=["user", "session_key", "expires_at"], name="idx_pin_sess_user_key_exp"),
+        ]
+
+    def __str__(self):
+        return f"UserPinSession({self.user_id} - {self.session_key})"
+
+
+class UserMessageBlock(TimeStampedModel):
+    """
+    Message-only block ('Block on getting messages'): not a full social user block.
+    The blocked user can still view profiles and send messages, but the blocker
+    will never receive any new incoming messages from them.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    blocker = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="message_blocked_users",
+    )
+    blocked_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="message_blocked_by",
+    )
+
+    class Meta:
+        db_table = "messaging_user_message_blocks"
+        verbose_name = "User Message Block"
+        verbose_name_plural = "User Message Blocks"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["blocker", "blocked_user"],
+                name="unique_user_message_block",
+            ),
+            models.CheckConstraint(
+                check=~models.Q(blocker=models.F("blocked_user")),
+                name="prevent_self_message_block",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["blocker", "blocked_user"], name="idx_msg_blk_pair"),
+        ]
+
+    def __str__(self):
+        return f"UserMessageBlock({self.blocker_id} blocked {self.blocked_user_id})"
+
+
+from django.core.cache import cache
+from django.db.models.signals import post_save, post_delete
+from django.dispatch import receiver
+
+
+@receiver([post_save, post_delete], sender=UserE2EEBackup)
+def _invalidate_e2ee_backup_cache(sender, instance, **kwargs):
+    cache.delete(f"e2ee_has_backup:{instance.user_id}")
+
+
+@receiver([post_save, post_delete], sender=UserPinSession)
+def _invalidate_pin_session_cache(sender, instance, **kwargs):
+    cache.delete(f"e2ee_pin_sess:{instance.user_id}:{instance.session_key}")

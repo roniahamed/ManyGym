@@ -382,7 +382,7 @@ class TestMessengerStyleE2EEBackupAndRestore:
             format="json",
         )
 
-        # Change PIN/password
+        # Change PIN/password endpoint is disabled (Pin Code can only be set once; use Forgot Pin Code Mail OTP)
         new_enc = encrypt_backup_bundle({"k": b64_encode(priv)}, secret="NewCode999", iterations=10000)
         chg_res = alice_client.post(
             "/api/v1/messaging/keys/backup/change-code/",
@@ -397,8 +397,7 @@ class TestMessengerStyleE2EEBackupAndRestore:
             },
             format="json",
         )
-        assert chg_res.status_code == status.HTTP_200_OK
-        assert chg_res.data["key_version"] == 2
+        assert chg_res.status_code == status.HTTP_400_BAD_REQUEST
 
         # Trigger 3 failed attempts -> lockout
         for i in range(3):
@@ -412,7 +411,7 @@ class TestMessengerStyleE2EEBackupAndRestore:
         # Even valid proof is now locked out
         locked_res = alice_client.post(
             "/api/v1/messaging/keys/backup/restore/",
-            {"auth_proof": new_enc["auth_proof"]},
+            {"auth_proof": encrypted["auth_proof"]},
             format="json",
         )
         assert locked_res.status_code == status.HTTP_403_FORBIDDEN
@@ -423,27 +422,35 @@ class TestMessengerStyleE2EEBackupAndRestore:
         assert del_res.status_code == status.HTTP_200_OK
         assert not UserE2EEBackup.objects.filter(user=alice).exists()
 
-    def test_five_digit_recovery_code_flow_and_validation(self, alice, bob, alice_client, bob_client):
+    def test_five_digit_pin_code_flow_and_validation(self, alice, bob, alice_client, bob_client):
         UserFollow.objects.create(follower=alice, followed_user=bob)
 
-        # Reject non-5-digit recovery codes
+        # Reject non-5-digit Pin Codes
         for invalid_code in ("1234", "123456", "abcde", "12 45"):
             bad_res = bob_client.post(
                 "/api/v1/messaging/keys/backup/",
-                {"recovery_code": invalid_code},
+                {"pin_code": invalid_code},
                 format="json",
             )
             assert bad_res.status_code == status.HTTP_400_BAD_REQUEST
 
-        # Set 5-digit recovery code directly
+        # Set 5-digit Pin Code directly
         set_res = bob_client.post(
             "/api/v1/messaging/keys/backup/",
-            {"recovery_code": "58294", "kdf_iterations": 10000},
+            {"pin_code": "58294", "kdf_iterations": 10000},
             format="json",
         )
         assert set_res.status_code == status.HTTP_200_OK
         assert set_res.data["pin_length"] == 5
         backup_pub = set_res.data["backup_public_key"]
+
+        # Setting Pin Code a second time fails (set only once)
+        second_set = bob_client.post(
+            "/api/v1/messaging/keys/backup/",
+            {"pin_code": "11111", "kdf_iterations": 10000},
+            format="json",
+        )
+        assert second_set.status_code == status.HTTP_409_CONFLICT
 
         # Alice sends encrypted message to Bob using Bob's backup_public_key
         conv_res = alice_client.post(
@@ -463,30 +470,17 @@ class TestMessengerStyleE2EEBackupAndRestore:
             format="json",
         )
 
-        # Change 5-digit code from 58294 -> 73915 while keeping the same master keypair
-        chg_res = bob_client.post(
-            "/api/v1/messaging/keys/backup/change-code/",
-            {
-                "current_recovery_code": "58294",
-                "new_recovery_code": "73915",
-                "kdf_iterations": 10000,
-            },
-            format="json",
-        )
-        assert chg_res.status_code == status.HTTP_200_OK
-        assert chg_res.data["key_version"] == 2
-
-        # Old code fails, new 5-digit code restores keys on a new device and decrypts stored message
+        # Wrong Pin Code fails, valid 5-digit Pin Code restores keys on a new device and decrypts stored message
         old_fail = bob_client.post(
             "/api/v1/messaging/keys/backup/restore/",
-            {"recovery_code": "58294"},
+            {"pin_code": "99999"},
             format="json",
         )
         assert old_fail.status_code == status.HTTP_403_FORBIDDEN
 
         restore_res = bob_client.post(
             "/api/v1/messaging/keys/backup/restore/",
-            {"recovery_code": "73915"},
+            {"pin_code": "58294"},
             format="json",
         )
         assert restore_res.status_code == status.HTTP_200_OK

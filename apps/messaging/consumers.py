@@ -1,9 +1,9 @@
 """
 Django Channels WebSocket Consumer for Real-time End-to-End Encrypted Messaging.
-Supports JWT authentication, room multiplexing, typing indicators, read receipts, and live ciphertext delivery.
+Supports JWT authentication, room multiplexing, typing indicators, read receipts,
+7-day Pin Code session gating, hidden/blocked message filtering, and unread badge updates.
 """
 
-import json
 from urllib.parse import parse_qs
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.db import database_sync_to_async
@@ -14,10 +14,12 @@ from apps.gyms.models import Gym
 from apps.messaging.services import (
     send_encrypted_message,
     mark_conversation_as_read,
+    is_pin_session_active,
+    resolve_pin_session_key,
 )
-from apps.messaging.selectors import get_conversation_by_id
+from apps.messaging.selectors import get_conversation_by_id, get_unread_conversations_count
 from apps.messaging.permissions import is_user_authorized_for_gym
-from common.enums import MessageSenderTypeEnum
+from common.enums import ConversationTypeEnum, MessageSenderTypeEnum
 
 
 class ChatConsumer(AsyncJsonWebsocketConsumer):
@@ -26,14 +28,13 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
     """
 
     async def connect(self):
-        # 1. Parse JWT Token from query string or headers
+        # 1. Parse JWT Token & optional device_id from query string or headers
         query_string = self.scope.get("query_string", b"").decode("utf-8")
         query_params = parse_qs(query_string)
         token_list = query_params.get("token", [])
 
+        headers = dict(self.scope.get("headers", []))
         if not token_list:
-            # Also check headers for Sec-WebSocket-Protocol or authorization
-            headers = dict(self.scope.get("headers", []))
             auth_header = headers.get(b"authorization", b"").decode("utf-8")
             if auth_header.startswith("Bearer "):
                 token_list = [auth_header.split(" ")[1]]
@@ -43,13 +44,23 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             return
 
         token_str = token_list[0]
-        user = await self.authenticate_token(token_str)
-        if not user:
+        auth_result = await self.authenticate_token(token_str)
+        if not auth_result:
             await self.close(code=4003)
             return
 
+        user, token_device_id = auth_result
         self.user = user
         self.scope["user"] = user
+        self.raw_token = token_str
+
+        qs_device_id = (query_params.get("device_id", [""])[0] or "").strip()
+        header_device_id = headers.get(b"x-device-id", b"").decode("utf-8").strip()
+        effective_device_id = qs_device_id or header_device_id or token_device_id or ""
+        self.pin_session_key, self.device_id = resolve_pin_session_key(
+            device_id=effective_device_id,
+            raw_token=token_str,
+        )
 
         # 2. Check gym context if requested
         gym_id_list = query_params.get("gym_id", [])
@@ -72,22 +83,25 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
         self.active_conversations = set()
 
+        badge_info = await self.fetch_unread_badge_info()
+
         # Send connection established event
         await self.send_json({
             "type": "connection_established",
             "user_id": str(self.user.id),
             "email": self.user.email,
             "gym_id": str(self.active_gym.id) if self.active_gym else None,
+            "unread_conversations_count": badge_info["unread_conversations_count"],
+            "browser_tab_title": badge_info["browser_tab_title"],
+            "pin_locked": badge_info["pin_locked"],
         })
 
     async def disconnect(self, close_code):
-        # Leave personal and gym groups
         if hasattr(self, "user_group_name"):
             await self.channel_layer.group_discard(self.user_group_name, self.channel_name)
         if hasattr(self, "gym_group_name"):
             await self.channel_layer.group_discard(self.gym_group_name, self.channel_name)
 
-        # Leave all joined conversation rooms
         if hasattr(self, "active_conversations"):
             for conv_id in list(self.active_conversations):
                 await self.channel_layer.group_discard(f"chat_conversation_{conv_id}", self.channel_name)
@@ -196,21 +210,63 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
 
     async def chat_message(self, event):
         """Dispatched when a new encrypted message is posted in the conversation room."""
+        msg_data = dict(event["data"])
+        hidden_for_user_id = msg_data.pop("hidden_for_user_id", None)
+        if hidden_for_user_id and str(self.user.id) == str(hidden_for_user_id):
+            return
+
+        if not self.active_gym and msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
+            if not await self.check_pin_session_active():
+                await self.send_json({
+                    "type": "pin_required",
+                    "conversation_id": msg_data.get("conversation_id"),
+                })
+                return
+
         await self.send_json({
             "type": "new_message",
-            "message": event["data"],
+            "message": msg_data,
         })
 
     async def chat_incoming(self, event):
         """Dispatched to personal or gym room to notify of an incoming message."""
+        msg_data = dict(event["data"])
+        if not self.active_gym and msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
+            if not await self.check_pin_session_active():
+                await self.send_json({
+                    "type": "pin_required",
+                    "conversation_id": msg_data.get("conversation_id"),
+                })
+                return
+
+        badge_info = await self.fetch_unread_badge_info()
         await self.send_json({
             "type": "incoming_notification",
-            "message": event["data"],
+            "message": msg_data,
+            "unread_conversations_count": badge_info["unread_conversations_count"],
+            "browser_tab_title": badge_info["browser_tab_title"],
+        })
+
+    async def chat_pin_activated(self, event):
+        """Dispatched when the user activates their 7-day Pin Code session."""
+        badge_info = await self.fetch_unread_badge_info()
+        await self.send_json({
+            "type": "pin_activated",
+            "data": event["data"],
+            "unread_conversations_count": badge_info["unread_conversations_count"],
+            "browser_tab_title": badge_info["browser_tab_title"],
+        })
+
+    async def chat_unread_count(self, event):
+        """Dispatched when unread conversation badge count changes."""
+        badge_info = await self.fetch_unread_badge_info()
+        await self.send_json({
+            "type": "unread_count_update",
+            "data": badge_info,
         })
 
     async def chat_typing(self, event):
         """Dispatched when another participant is typing."""
-        # Don't echo typing back to the authoring user
         if event["data"].get("user_id") != str(self.user.id):
             await self.send_json({
                 "type": "typing_indicator",
@@ -231,9 +287,33 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         try:
             token = AccessToken(token_str)
             user_id = token.get("user_id")
-            return User.objects.filter(id=user_id, is_active=True).first()
+            user = User.objects.filter(id=user_id, is_active=True).first()
+            if not user:
+                return None
+            return user, str(token.get("device_id") or "")
         except Exception:
             return None
+
+    @database_sync_to_async
+    def check_pin_session_active(self) -> bool:
+        return is_pin_session_active(
+            self.user,
+            session_key=self.pin_session_key,
+            raw_token=self.raw_token,
+        )
+
+    @database_sync_to_async
+    def fetch_unread_badge_info(self):
+        pin_active = True if self.active_gym else is_pin_session_active(
+            self.user,
+            session_key=self.pin_session_key,
+            raw_token=self.raw_token,
+        )
+        return get_unread_conversations_count(
+            user=self.user,
+            gym=self.active_gym,
+            pin_session_active=pin_active,
+        )
 
     @database_sync_to_async
     def resolve_gym(self, gym_id: str, user: User):

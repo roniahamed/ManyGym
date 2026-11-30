@@ -1,12 +1,12 @@
 import logging
 from typing import Optional, Dict, Any, List
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
-from apps.users.models import User
+from apps.users.models import User, UserFollow
 from apps.gyms.models import Gym
 from apps.messaging.models import (
     Conversation,
@@ -19,10 +19,13 @@ from apps.messaging.models import (
 )
 from apps.messaging.permissions import (
     assert_can_access_conversation,
+    assert_can_send_in_user_conversation,
     is_user_authorized_for_gym,
     can_user_message_gym,
 )
+from apps.messaging.services.conversation_services import mark_conversation_as_read  # noqa: F401
 from apps.messaging.services.device_key_services import broadcast_realtime_event
+from common.enums import ConversationContainerEnum, UserAudienceMessagingEnum
 from common.exceptions import (
     DomainValidationError,
     PermissionDeniedError,
@@ -71,6 +74,8 @@ def send_encrypted_message(
     - Personal (user_to_user) conversations strictly require E2EE (ciphertext + nonce; plaintext is rejected/never stored).
     - Gym conversations (user_to_gym, gym_to_gym) support plain non-E2EE messaging (`plaintext` / `message`) without E2EE keys,
       while keeping backward compatibility if an encrypted payload is supplied.
+    - Enforces user block, message block ('Block on getting messages'), deactivation rules,
+      Message Requests routing (who_can_message=everyone & non-follow), and container notification suppression.
     """
     is_personal_chat = conversation.conversation_type == ConversationTypeEnum.USER_TO_USER
     clean_plaintext = plaintext.strip() if isinstance(plaintext, str) else ""
@@ -102,6 +107,9 @@ def send_encrypted_message(
     # Validate sender access to the conversation
     assert_can_access_conversation(sender_user, conversation, gym_context=sender_gym)
 
+    receiver_user: Optional[User] = None
+    is_hidden_for_receiver = False
+
     # If sending on behalf of a gym, verify authorization
     if sender_type == MessageSenderTypeEnum.GYM:
         if not sender_gym:
@@ -112,6 +120,31 @@ def send_encrypted_message(
         # Individual user sender
         if conversation.conversation_type == ConversationTypeEnum.USER_TO_GYM:
             can_user_message_gym(sender_user, conversation.gym_a)
+        elif is_personal_chat:
+            receiver_user, is_hidden_for_receiver = assert_can_send_in_user_conversation(sender_user, conversation)
+
+            # If sender was in 'requests' and is replying, promote sender's container to 'inbox'
+            ConversationParticipant.objects.filter(
+                conversation=conversation,
+                user=sender_user,
+                container=ConversationContainerEnum.REQUESTS,
+            ).update(container=ConversationContainerEnum.INBOX, is_archived=False)
+
+            # First message under who_can_message=everyone from non-followed/non-follower goes to receiver's 'requests'
+            if (
+                not conversation.messages.exists()
+                and receiver_user.get_settings().who_can_message == UserAudienceMessagingEnum.EVERYONE
+            ):
+                has_follow_relation = UserFollow.objects.filter(
+                    Q(follower=sender_user, followed_user=receiver_user)
+                    | Q(follower=receiver_user, followed_user=sender_user)
+                ).exists()
+                if not has_follow_relation:
+                    ConversationParticipant.objects.filter(
+                        conversation=conversation,
+                        user=receiver_user,
+                        container=ConversationContainerEnum.INBOX,
+                    ).update(container=ConversationContainerEnum.REQUESTS)
 
     # Create the message record
     message = EncryptedMessage.objects.create(
@@ -128,6 +161,7 @@ def send_encrypted_message(
         recipient_key_fingerprint=recipient_key_fingerprint or "",
         encrypted_keys=encrypted_keys or {},
         delivery_status=MessageDeliveryStatusEnum.SENT,
+        hidden_for_user=receiver_user if is_hidden_for_receiver else None,
         sent_at=timezone.now(),
     )
 
@@ -156,25 +190,29 @@ def send_encrypted_message(
         ]
         MessageSearchToken.objects.bulk_create(token_objs, ignore_conflicts=True)
 
-    # Update conversation metadata
-    conversation.last_message_at = message.sent_at
-    conversation.last_message_preview = stored_plaintext[:255] if not is_encrypted else "🔒 Encrypted Message"
-    conversation.save(update_fields=["last_message_at", "last_message_preview", "updated_at"])
+    # Update conversation metadata (do not bump preview/timestamp if hidden from recipient)
+    if not is_hidden_for_receiver:
+        conversation.last_message_at = message.sent_at
+        conversation.last_message_preview = stored_plaintext[:255] if not is_encrypted else "🔒 Encrypted Message"
+        conversation.save(update_fields=["last_message_at", "last_message_preview", "updated_at"])
 
-    # Update unread count for other participants using atomic DB-level F expression
+    # Determine recipients and update unread count unless message is hidden for receiver
     other_qs = ConversationParticipant.objects.filter(conversation=conversation)
     if sender_type == MessageSenderTypeEnum.USER:
         other_qs = other_qs.exclude(user=sender_user)
     elif sender_type == MessageSenderTypeEnum.GYM:
         other_qs = other_qs.exclude(gym=sender_gym)
 
-    other_targets = list(other_qs.values_list("user_id", "gym_id"))
-    other_qs.update(unread_count=F("unread_count") + 1, updated_at=timezone.now())
+    other_targets = list(other_qs.values_list("user_id", "gym_id", "container", "is_muted", "is_archived"))
+
+    if not is_hidden_for_receiver:
+        other_qs.update(unread_count=F("unread_count") + 1, updated_at=timezone.now())
 
     # Real-time WebSockets dispatch payload
     payload = {
         "id": str(message.id),
         "conversation_id": str(conversation.id),
+        "conversation_type": conversation.conversation_type,
         "sender_type": message.sender_type,
         "sender_user_id": str(message.sender_user_id) if message.sender_user_id else None,
         "sender_gym_id": str(message.sender_gym_id) if message.sender_gym_id else None,
@@ -191,15 +229,28 @@ def send_encrypted_message(
         "sent_at": message.sent_at.isoformat(),
     }
 
+    room_payload = dict(payload)
+    if is_hidden_for_receiver and receiver_user:
+        room_payload["hidden_for_user_id"] = str(receiver_user.id)
+
     # Broadcast to conversation room
     broadcast_realtime_event(
         f"chat_conversation_{conversation.id}",
         "chat_message",
-        payload,
+        room_payload,
     )
 
-    # Also notify recipient personal/gym channels for push notifications / badge counts
-    for user_id, gym_id in other_targets:
+    if is_hidden_for_receiver:
+        return message
+
+    # Notify recipients ONLY if their conversation is in INBOX and not muted/archived
+    notifiable_targets = [
+        (uid, gid)
+        for uid, gid, container, is_muted, is_archived in other_targets
+        if container == ConversationContainerEnum.INBOX and not is_muted and not is_archived
+    ]
+
+    for user_id, gym_id in notifiable_targets:
         if user_id:
             broadcast_realtime_event(f"chat_user_{user_id}", "chat_incoming", payload)
         elif gym_id:
@@ -212,7 +263,7 @@ def send_encrypted_message(
         if sender_type == MessageSenderTypeEnum.USER and sender_user:
             sender_title = f"{sender_user.first_name} {sender_user.last_name}".strip() or sender_user.email
 
-        for user_id, gym_id in other_targets:
+        for user_id, gym_id in notifiable_targets:
             if user_id:
                 target_user = User.objects.filter(id=user_id).first()
                 if target_user:
@@ -233,7 +284,6 @@ def send_encrypted_message(
                 staff_user_ids = list(
                     GymStaffAssignment.objects.filter(gym_id=gym_id, status=StaffStatus.ACTIVE).values_list("user_id", flat=True)
                 )
-                from apps.gyms.models import Gym
                 gym_obj = Gym.objects.filter(id=gym_id).first()
                 if gym_obj and getattr(gym_obj, "owner_user_id", None):
                     staff_user_ids.append(gym_obj.owner_user_id)
@@ -261,64 +311,6 @@ def send_encrypted_message(
 
 
 @transaction.atomic
-def mark_conversation_as_read(
-    conversation: Conversation,
-    user: User,
-    gym: Optional[Gym] = None,
-    up_to_message_id: Optional[str] = None,
-) -> int:
-    """
-    Marks messages in a conversation as read by the user (or gym context).
-    Resets participant unread count and creates delivery receipts.
-    Broadcasts real-time read receipt to conversation participants.
-    """
-    assert_can_access_conversation(user, conversation, gym_context=gym)
-
-    now = timezone.now()
-
-    # Find the participant record directly
-    if gym:
-        participant = ConversationParticipant.objects.filter(conversation=conversation, gym=gym).first()
-    else:
-        participant = ConversationParticipant.objects.filter(conversation=conversation, user=user).first()
-
-    if participant:
-        participant.unread_count = 0
-        participant.last_read_at = now
-        if up_to_message_id:
-            participant.last_read_message_id = up_to_message_id
-        participant.save(update_fields=["unread_count", "last_read_at", "last_read_message_id", "updated_at"])
-
-    # Update unread messages sent by others
-    messages_qs = conversation.messages.filter(delivery_status__in=[MessageDeliveryStatusEnum.SENT, MessageDeliveryStatusEnum.DELIVERED])
-    if gym:
-        messages_qs = messages_qs.exclude(sender_gym=gym)
-    else:
-        messages_qs = messages_qs.exclude(sender_user=user)
-
-    updated_count = messages_qs.update(
-        delivery_status=MessageDeliveryStatusEnum.READ,
-        read_at=now,
-    )
-
-    # Realtime notification of read receipt
-    receipt_data = {
-        "conversation_id": str(conversation.id),
-        "read_by_user_id": str(user.id),
-        "read_by_gym_id": str(gym.id) if gym else None,
-        "timestamp": now.isoformat(),
-        "read_count": updated_count,
-    }
-    broadcast_realtime_event(
-        f"chat_conversation_{conversation.id}",
-        "chat_read_receipt",
-        receipt_data,
-    )
-
-    return updated_count
-
-
-@transaction.atomic
 def index_message_search_tokens(
     user: User,
     items: List[Dict[str, Any]],
@@ -334,6 +326,7 @@ def index_message_search_tokens(
     msg_ids = [item["message_id"] for item in items]
     messages = list(
         EncryptedMessage.objects.filter(id__in=msg_ids)
+        .exclude(hidden_for_user=user)
         .select_related("conversation", "conversation__gym_a", "conversation__gym_b")
     )
     msg_map = {str(m.id): m for m in messages}

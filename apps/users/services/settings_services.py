@@ -178,6 +178,11 @@ def apply_user_access_control_action(
 
         # Revoke all session tokens
         AuthToken.objects.filter(user=user).delete()
+
+        # Immediately delete all conversations and message history for deleted account
+        from apps.messaging.services.conversation_services import delete_user_messaging_data
+        delete_user_messaging_data(user)
+
         logger.info("Soft-deleted user account %s (%s)", user.email, user.id)
         return UserSetting.objects.select_related("user", "user__profile").get(pk=settings_obj.pk)
 

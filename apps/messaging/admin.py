@@ -3,6 +3,8 @@ from apps.messaging.models import (
     UserDeviceKey,
     GymDeviceKey,
     UserE2EEBackup,
+    UserPinSession,
+    UserMessageBlock,
     Conversation,
     ConversationParticipant,
     EncryptedMessage,
@@ -34,8 +36,8 @@ class ConversationAdmin(admin.ModelAdmin):
 
 @admin.register(ConversationParticipant)
 class ConversationParticipantAdmin(admin.ModelAdmin):
-    list_display = ("conversation", "participant_type", "user", "gym", "unread_count", "last_read_at")
-    list_filter = ("participant_type",)
+    list_display = ("conversation", "participant_type", "user", "gym", "container", "unread_count", "last_read_at")
+    list_filter = ("participant_type", "container")
 
 
 @admin.register(EncryptedMessage)
@@ -62,3 +64,16 @@ class UserE2EEBackupAdmin(admin.ModelAdmin):
 class MessageSearchTokenAdmin(admin.ModelAdmin):
     list_display = ("message", "conversation", "owner_user", "owner_gym", "created_at")
     search_fields = ("token_hash", "conversation__id")
+
+
+@admin.register(UserPinSession)
+class UserPinSessionAdmin(admin.ModelAdmin):
+    list_display = ("user", "session_key", "device_id", "activated_at", "expires_at", "is_active")
+    search_fields = ("user__email", "session_key", "device_id")
+    list_filter = ("is_active",)
+
+
+@admin.register(UserMessageBlock)
+class UserMessageBlockAdmin(admin.ModelAdmin):
+    list_display = ("blocker", "blocked_user", "created_at")
+    search_fields = ("blocker__email", "blocked_user__email")

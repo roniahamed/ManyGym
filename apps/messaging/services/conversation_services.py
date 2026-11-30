@@ -1,12 +1,20 @@
+import uuid
 from typing import Optional, Dict, Any
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from apps.users.models import User
+from apps.users.models import User, UserFollow
 from apps.gyms.models import Gym
 from apps.messaging.models import (
     Conversation,
     ConversationParticipant,
+    UserDeviceKey,
+    UserE2EEBackup,
+    UserPinSession,
+    UserMessageBlock,
+    MessageDeliveryReceipt,
+    MessageSearchToken,
 )
 from apps.messaging.permissions import (
     can_user_message_gym,
@@ -16,9 +24,11 @@ from apps.messaging.permissions import (
 )
 from apps.messaging.services.device_key_services import broadcast_realtime_event
 from common.enums import (
+    ConversationContainerEnum,
     ConversationTypeEnum,
     MessageSenderTypeEnum,
     MessageDeliveryStatusEnum,
+    UserAudienceMessagingEnum,
 )
 from common.exceptions import (
     DomainValidationError,
@@ -27,11 +37,29 @@ from common.exceptions import (
 )
 
 
+def _resolve_user_to_user_recipient_container(sender: User, receiver: User) -> str:
+    """
+    Determines the initial container for `receiver` in a User-to-User conversation.
+    If receiver's who_can_message is 'everyone' and sender is neither followed nor a follower,
+    the conversation starts in 'requests' for the receiver.
+    """
+    setting = receiver.get_settings()
+    if setting.who_can_message == UserAudienceMessagingEnum.EVERYONE:
+        has_follow_relation = UserFollow.objects.filter(
+            Q(follower=sender, followed_user=receiver)
+            | Q(follower=receiver, followed_user=sender)
+        ).exists()
+        if not has_follow_relation:
+            return ConversationContainerEnum.REQUESTS
+    return ConversationContainerEnum.INBOX
+
+
 @transaction.atomic
 def get_or_create_user_to_user_conversation(user_a: User, user_b: User) -> Conversation:
     """
     Initiates or retrieves a 1-on-1 User-to-User conversation.
     Enforces canonical ordering (min UUID, max UUID) to ensure uniqueness.
+    `user_a` is the initiator and `user_b` is the recipient.
     """
     if user_a.id == user_b.id:
         raise DomainValidationError("Cannot create a conversation with yourself.")
@@ -48,15 +76,18 @@ def get_or_create_user_to_user_conversation(user_a: User, user_b: User) -> Conve
     )
 
     if created:
+        recipient_container = _resolve_user_to_user_recipient_container(user_a, user_b)
         ConversationParticipant.objects.create(
             conversation=conversation,
             participant_type=MessageSenderTypeEnum.USER,
             user=first_user,
+            container=recipient_container if first_user.id == user_b.id else ConversationContainerEnum.INBOX,
         )
         ConversationParticipant.objects.create(
             conversation=conversation,
             participant_type=MessageSenderTypeEnum.USER,
             user=second_user,
+            container=recipient_container if second_user.id == user_b.id else ConversationContainerEnum.INBOX,
         )
 
     return conversation
@@ -220,6 +251,146 @@ def initiate_conversation(
 
 
 @transaction.atomic
+def move_conversation_to_container(
+    conversation: Conversation,
+    user: User,
+    container: str,
+    gym: Optional[Gym] = None,
+) -> ConversationParticipant:
+    """
+    Transfers a participant's conversation between containers ('inbox', 'archived', 'spam').
+    Users CANNOT manually transfer a conversation into the 'requests' container.
+    """
+    assert_can_access_conversation(user, conversation, gym_context=gym)
+
+    normalized = (container or "").strip().lower()
+    if normalized == ConversationContainerEnum.REQUESTS:
+        raise DomainValidationError("Conversations cannot be manually transferred to the Requests container.")
+
+    allowed = {
+        ConversationContainerEnum.INBOX,
+        ConversationContainerEnum.ARCHIVED,
+        ConversationContainerEnum.SPAM,
+    }
+    if normalized not in allowed:
+        raise DomainValidationError(
+            f"Invalid container '{container}'. Choose 'inbox', 'archived', or 'spam'."
+        )
+
+    if gym:
+        participant = ConversationParticipant.objects.filter(conversation=conversation, gym=gym).first()
+    else:
+        participant = ConversationParticipant.objects.filter(conversation=conversation, user=user).first()
+
+    if not participant:
+        raise ResourceNotFoundError("Conversation participant record not found.")
+
+    participant.container = normalized
+    participant.is_archived = normalized == ConversationContainerEnum.ARCHIVED
+    participant.save(update_fields=["container", "is_archived", "updated_at"])
+
+    if not gym:
+        broadcast_realtime_event(
+            f"chat_user_{user.id}",
+            "chat_unread_count",
+            {"conversation_id": str(conversation.id)},
+        )
+
+    return participant
+
+
+@transaction.atomic
+def accept_message_request(
+    conversation: Conversation,
+    user: User,
+    gym: Optional[Gym] = None,
+) -> ConversationParticipant:
+    """Moves a conversation from 'requests' into 'inbox'."""
+    assert_can_access_conversation(user, conversation, gym_context=gym)
+
+    if gym:
+        participant = ConversationParticipant.objects.filter(conversation=conversation, gym=gym).first()
+    else:
+        participant = ConversationParticipant.objects.filter(conversation=conversation, user=user).first()
+
+    if not participant:
+        raise ResourceNotFoundError("Conversation participant record not found.")
+
+    if participant.container != ConversationContainerEnum.REQUESTS:
+        raise DomainValidationError("This conversation is not in Requests.")
+
+    participant.container = ConversationContainerEnum.INBOX
+    participant.is_archived = False
+    participant.save(update_fields=["container", "is_archived", "updated_at"])
+
+    if not gym:
+        broadcast_realtime_event(
+            f"chat_user_{user.id}",
+            "chat_unread_count",
+            {"conversation_id": str(conversation.id)},
+        )
+
+    return participant
+
+
+@transaction.atomic
+def block_user_on_messages(blocker: User, target_user_id: str) -> UserMessageBlock:
+    """
+    Blocks a user solely from delivering new messages to `blocker` ('Block on getting messages').
+    Not a full social user block: the opposite user can still view profiles and send messages,
+    but those new messages will never be received by `blocker`.
+    """
+    from apps.messaging.selectors import resolve_user_instance
+
+    target_user = resolve_user_instance(str(target_user_id))
+    if target_user.id == blocker.id:
+        raise DomainValidationError("You cannot block yourself from messages.")
+
+    block_obj, _ = UserMessageBlock.objects.get_or_create(
+        blocker=blocker,
+        blocked_user=target_user,
+    )
+    return block_obj
+
+
+@transaction.atomic
+def unblock_user_on_messages(blocker: User, target_user_id: str) -> bool:
+    """Removes a message-only block ('Block on getting messages') for `blocker`."""
+    try:
+        target_uuid = uuid.UUID(str(target_user_id))
+    except (ValueError, TypeError, AttributeError):
+        raise DomainValidationError("Invalid user_id.")
+
+    deleted_count, _ = UserMessageBlock.objects.filter(
+        blocker=blocker,
+        blocked_user_id=target_uuid,
+    ).delete()
+    if deleted_count == 0:
+        raise ResourceNotFoundError("Message block record not found.")
+    return True
+
+
+@transaction.atomic
+def delete_user_messaging_data(user: User) -> int:
+    """
+    Deletes all conversations and message history involving `user`,
+    along with their E2EE device keys, Pin Code backups, PIN sessions, and message blocks.
+    Called immediately when a user deletes their account.
+    """
+    deleted_convs, _ = Conversation.objects.filter(
+        Q(user_a=user) | Q(user_b=user)
+    ).delete()
+
+    UserDeviceKey.objects.filter(user=user).delete()
+    UserE2EEBackup.objects.filter(user=user).delete()
+    UserPinSession.objects.filter(user=user).delete()
+    UserMessageBlock.objects.filter(Q(blocker=user) | Q(blocked_user=user)).delete()
+    MessageSearchToken.objects.filter(owner_user=user).delete()
+    MessageDeliveryReceipt.objects.filter(user=user).delete()
+    return deleted_convs
+
+
+@transaction.atomic
 def mark_conversation_as_read(
     conversation: Conversation,
     user: User,
@@ -235,7 +406,6 @@ def mark_conversation_as_read(
 
     now = timezone.now()
 
-    # Find the participant record directly
     if gym:
         participant = ConversationParticipant.objects.filter(conversation=conversation, gym=gym).first()
     else:
@@ -248,8 +418,10 @@ def mark_conversation_as_read(
             participant.last_read_message_id = up_to_message_id
         participant.save(update_fields=["unread_count", "last_read_at", "last_read_message_id", "updated_at"])
 
-    # Update unread messages sent by others
-    messages_qs = conversation.messages.filter(delivery_status__in=[MessageDeliveryStatusEnum.SENT, MessageDeliveryStatusEnum.DELIVERED])
+    # Update unread messages sent by others (excluding hidden messages)
+    messages_qs = conversation.messages.filter(
+        delivery_status__in=[MessageDeliveryStatusEnum.SENT, MessageDeliveryStatusEnum.DELIVERED]
+    ).exclude(hidden_for_user=user)
     if gym:
         messages_qs = messages_qs.exclude(sender_gym=gym)
     else:
@@ -273,5 +445,12 @@ def mark_conversation_as_read(
         "chat_read_receipt",
         receipt_data,
     )
+
+    if not gym:
+        broadcast_realtime_event(
+            f"chat_user_{user.id}",
+            "chat_unread_count",
+            {"conversation_id": str(conversation.id)},
+        )
 
     return updated_count

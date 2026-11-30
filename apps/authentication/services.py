@@ -31,6 +31,7 @@ def issue_context_token(user: User, context_type: str = TokenContextType.PERSONA
     refresh["email"] = user.email
     refresh["first_name"] = user.first_name
     refresh["last_name"] = user.last_name
+    refresh["device_id"] = device_id or ""
 
     scopes = []
     if context_type == TokenContextType.GYM and gym:
@@ -49,6 +50,7 @@ def issue_context_token(user: User, context_type: str = TokenContextType.PERSONA
     access["email"] = user.email
     access["first_name"] = user.first_name
     access["last_name"] = user.last_name
+    access["device_id"] = device_id or ""
     access["gym_id"] = str(gym.id) if (context_type == TokenContextType.GYM and gym) else None
     access["gym_name"] = gym.name if (context_type == TokenContextType.GYM and gym) else None
     access["scopes"] = scopes
@@ -363,7 +365,8 @@ def refresh_context_token(refresh_token_str: str) -> dict:
     revoke_token(access_token_str="", refresh_token_str=refresh_token_str)
 
     # Issue fresh contextual token pair
-    return issue_context_token(user, context_type=context_type, gym=gym)
+    device_id = old_refresh.payload.get("device_id", "")
+    return issue_context_token(user, context_type=context_type, gym=gym, device_id=device_id)
 
 
 def cleanup_expired_tokens() -> int:

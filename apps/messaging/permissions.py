@@ -21,23 +21,23 @@ from common.exceptions import (
 def can_user_message_user(sender: User, receiver: User) -> bool:
     """
     Evaluates whether an individual user is permitted to message another user:
-    1. Rejects if either user has blocked the other in UserBlockedUser.
+    1. Rejects if sender has blocked receiver in UserBlockedUser ('You have blocked this person. Click here to unblock.').
+       Note: If receiver blocked sender (UserBlockedUser or UserMessageBlock), sender can still send messages
+       ('Block on getting messages' / 'Someone blocked me' flow), but receiver will not receive them.
     2. Validates receiver account lifecycle (deleted / deactivated).
     3. Validates receiver UserSetting.who_can_message (everyone, followers, no_one).
     """
     from apps.users.models import UserBlockedUser, UserFollow
-    from common.enums import UserAudienceMessagingEnum
+    from common.enums import UserAudienceMessagingEnum, UserStatus
 
-    if UserBlockedUser.objects.filter(blocker=receiver, blocked_user=sender).exists():
-        raise PermissionDeniedError("You have been blocked from messaging this user.")
     if UserBlockedUser.objects.filter(blocker=sender, blocked_user=receiver).exists():
-        raise DomainValidationError("You cannot message a user you have blocked. Unblock them first.")
+        raise DomainValidationError("You have blocked this person. Click here to unblock.")
 
     setting = receiver.get_settings()
-    if setting.is_deleted:
+    if setting.is_deleted or receiver.status == UserStatus.DELETED:
         raise ResourceNotFoundError("User not found.")
-    if setting.is_deactivated:
-        raise DomainValidationError("This user account is deactivated and cannot receive new messages.")
+    if setting.is_deactivated or receiver.status == UserStatus.DEACTIVATED:
+        raise DomainValidationError("You can’t send messages to this user right now.")
 
     policy = setting.who_can_message
     if policy == UserAudienceMessagingEnum.NO_ONE:
@@ -47,6 +47,38 @@ def can_user_message_user(sender: User, receiver: User) -> bool:
             raise DomainValidationError("This user only accepts direct messages from their followers.")
 
     return True
+
+
+def assert_can_send_in_user_conversation(sender: User, conversation) -> tuple[User, bool]:
+    """
+    Validates sending a message in an existing USER_TO_USER conversation.
+    Returns (receiver_user, is_hidden_for_receiver).
+    - Rejects if sender has blocked receiver (UserBlockedUser), or receiver is deleted/deactivated.
+    - If receiver has blocked sender (UserBlockedUser OR UserMessageBlock), allows sending
+      but sets is_hidden_for_receiver=True so receiver never receives the message.
+    """
+    from apps.users.models import UserBlockedUser
+    from apps.messaging.models import UserMessageBlock
+    from common.enums import UserStatus
+
+    receiver = conversation.user_b if conversation.user_a_id == sender.id else conversation.user_a
+    if not receiver:
+        raise ResourceNotFoundError("Recipient user not found.")
+
+    if UserBlockedUser.objects.filter(blocker=sender, blocked_user=receiver).exists():
+        raise DomainValidationError("You have blocked this person. Click here to unblock.")
+
+    setting = receiver.get_settings()
+    if setting.is_deleted or receiver.status == UserStatus.DELETED:
+        raise ResourceNotFoundError("User not found.")
+    if setting.is_deactivated or receiver.status == UserStatus.DEACTIVATED:
+        raise DomainValidationError("You can’t send messages to this user right now.")
+
+    is_hidden_for_receiver = (
+        UserBlockedUser.objects.filter(blocker=receiver, blocked_user=sender).exists()
+        or UserMessageBlock.objects.filter(blocker=receiver, blocked_user=sender).exists()
+    )
+    return receiver, is_hidden_for_receiver
 
 
 def can_user_message_gym(user, gym: Gym) -> bool:

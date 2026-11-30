@@ -254,6 +254,7 @@ class OTPVerification(models.Model):
         SIGNUP_VERIFICATION = "signup_verification", "Signup Verification"
         PASSWORD_RESET = "password_reset", "Password Reset"
         TWO_FACTOR = "two_factor", "Two Factor Authentication"
+        PIN_CODE_RESET = "pin_code_reset", "Pin Code Reset"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     email = models.EmailField(db_index=True)

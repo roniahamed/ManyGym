@@ -7,7 +7,7 @@ import uuid
 from typing import Optional, List, Dict, Any
 
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import Q, QuerySet, Value, Count, Max
+from django.db.models import Q, QuerySet, Value, Count, Max, Prefetch
 from django.db.models.functions import Concat
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -18,12 +18,25 @@ from apps.messaging.models import (
     UserDeviceKey,
     GymDeviceKey,
     UserE2EEBackup,
+    UserMessageBlock,
     Conversation,
+    ConversationParticipant,
     EncryptedMessage,
     MessageSearchToken,
 )
 from apps.messaging.permissions import assert_can_access_conversation
-from common.enums import ConversationTypeEnum, UserAudienceMessagingEnum
+from apps.messaging.services.backup_services import (
+    PIN_SESSION_LIFETIME_DAYS,
+    extract_raw_bearer_token,
+    get_active_pin_session,
+    is_pin_session_active,
+    resolve_pin_session_key,
+)
+from common.enums import (
+    ConversationContainerEnum,
+    ConversationTypeEnum,
+    UserAudienceMessagingEnum,
+)
 from common.exceptions import DomainValidationError, PermissionDeniedError, ResourceNotFoundError
 
 
@@ -86,12 +99,23 @@ def get_user_e2ee_backup_public_key(user_identifier: str) -> Optional[Dict[str, 
     return backup
 
 
-def get_user_e2ee_backup_status(user: User) -> Dict[str, Any]:
-    """Returns personal user E2EE backup status and KDF parameters (without encrypted blob)."""
+def get_user_e2ee_backup_status(
+    user: User,
+    request=None,
+    device_id: str = "",
+    raw_token: str = "",
+) -> Dict[str, Any]:
+    """Returns personal user Pin Code / E2EE backup status, KDF parameters, and 7-day session status."""
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
     if not backup:
         return {
             "has_backup": False,
+            "has_pin_code": False,
+            "can_set_pin": True,
+            "pin_session_active": True,
+            "pin_required": False,
+            "pin_session_expires_at": None,
+            "pin_session_lifetime_days": PIN_SESSION_LIFETIME_DAYS,
             "secret_type": None,
             "pin_length": 5,
             "kdf_algorithm": None,
@@ -111,11 +135,22 @@ def get_user_e2ee_backup_status(user: User) -> Dict[str, Any]:
             "last_restored_at": None,
         }
 
+    eff_raw_token = (raw_token or "").strip() or extract_raw_bearer_token(request)
+    session_key, _ = resolve_pin_session_key(request=request, device_id=device_id, raw_token=eff_raw_token)
+    active_session = get_active_pin_session(user, session_key=session_key, raw_token=eff_raw_token)
+    pin_session_active = active_session is not None
+
     now = timezone.now()
     is_locked = bool(backup.locked_until and backup.locked_until > now)
     remaining = 0 if is_locked else max(0, backup.max_attempts - backup.failed_attempts)
     return {
         "has_backup": True,
+        "has_pin_code": True,
+        "can_set_pin": False,
+        "pin_session_active": pin_session_active,
+        "pin_required": not pin_session_active,
+        "pin_session_expires_at": active_session.expires_at if active_session else None,
+        "pin_session_lifetime_days": PIN_SESSION_LIFETIME_DAYS,
         "secret_type": backup.secret_type,
         "pin_length": backup.pin_length,
         "kdf_algorithm": backup.kdf_algorithm,
@@ -137,13 +172,13 @@ def get_user_e2ee_backup_status(user: User) -> Dict[str, Any]:
 
 
 def get_user_e2ee_backup_for_fetch(user: User) -> UserE2EEBackup:
-    """Fetches the personal user's active E2EE backup record, enforcing lockout checks."""
+    """Fetches the personal user's active Pin Code / E2EE backup record, enforcing lockout checks."""
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
     if not backup:
-        raise ResourceNotFoundError("No active E2EE backup found for this account.")
+        raise ResourceNotFoundError("No active Pin Code backup found for this account.")
     if backup.locked_until and backup.locked_until > timezone.now():
         raise PermissionDeniedError(
-            "E2EE backup is temporarily locked due to too many failed attempts.",
+            "Pin Code backup is temporarily locked due to too many failed attempts.",
             details={
                 "is_locked": True,
                 "locked_until": backup.locked_until.isoformat(),
@@ -333,17 +368,35 @@ def list_conversations_for_entity(
     user: User,
     gym: Optional[Gym] = None,
     limit: Optional[int] = None,
+    container: Optional[str] = ConversationContainerEnum.INBOX,
 ) -> QuerySet[Conversation]:
     """
-    Retrieves all conversations for an entity with zero N+1 queries.
-    Uses select_related for 1-to-1 relationships (user profiles) and
-    prefetch_related for participants and their profiles.
+    Retrieves conversations for an entity filtered by container ('inbox', 'archived', 'spam', 'requests', or 'all')
+    with zero N+1 queries.
     """
-    base_filter = (
-        Q(gym_a=gym) | Q(gym_b=gym) | Q(participants__gym=gym)
-        if gym
-        else Q(user_a=user) | Q(user_b=user) | Q(participants__user=user)
-    )
+    normalized_container = (container or ConversationContainerEnum.INBOX).strip().lower()
+    if normalized_container == "all":
+        base_filter = (
+            Q(participants__gym=gym)
+            if gym
+            else Q(participants__user=user)
+        )
+    else:
+        valid_containers = {
+            ConversationContainerEnum.INBOX,
+            ConversationContainerEnum.ARCHIVED,
+            ConversationContainerEnum.SPAM,
+            ConversationContainerEnum.REQUESTS,
+        }
+        if normalized_container not in valid_containers:
+            raise DomainValidationError(
+                f"Invalid container '{container}'. Choose 'inbox', 'archived', 'spam', 'requests', or 'all'."
+            )
+        base_filter = (
+            Q(participants__gym=gym, participants__container=normalized_container)
+            if gym
+            else Q(participants__user=user, participants__container=normalized_container)
+        )
 
     qs = (
         Conversation.objects.filter(base_filter)
@@ -351,14 +404,22 @@ def list_conversations_for_entity(
         .select_related(
             "user_a",
             "user_a__profile",
+            "user_a__settings",
             "user_b",
             "user_b__profile",
+            "user_b__settings",
             "gym_a",
             "gym_b",
         )
         .prefetch_related(
-            "participants__user__profile",
-            "participants__gym",
+            Prefetch(
+                "participants",
+                queryset=ConversationParticipant.objects.select_related(
+                    "user__profile",
+                    "user__settings",
+                    "gym",
+                ),
+            )
         )
         .order_by("-last_message_at", "-created_at")
     )
@@ -367,6 +428,42 @@ def list_conversations_for_entity(
         qs = qs[:limit]
 
     return qs
+
+
+def get_conversation_block_context(
+    user: User,
+    conversations: List[Conversation],
+    gym: Optional[Gym] = None,
+) -> Dict[str, set]:
+    """
+    Batch-resolves which peer users in `conversations` are blocked by `user`
+    (via full UserBlockedUser or message-only UserMessageBlock) in at most 2 queries.
+    """
+    if gym or not user or not getattr(user, "is_authenticated", False):
+        return {"blocked_user_ids": set(), "message_blocked_user_ids": set()}
+
+    peer_ids = set()
+    for conv in conversations:
+        if conv.conversation_type == ConversationTypeEnum.USER_TO_USER:
+            peer_id = conv.user_b_id if conv.user_a_id == user.id else conv.user_a_id
+            if peer_id:
+                peer_ids.add(peer_id)
+
+    if not peer_ids:
+        return {"blocked_user_ids": set(), "message_blocked_user_ids": set()}
+
+    blocked_user_ids = set(
+        UserBlockedUser.objects.filter(blocker=user, blocked_user_id__in=peer_ids)
+        .values_list("blocked_user_id", flat=True)
+    )
+    message_blocked_user_ids = set(
+        UserMessageBlock.objects.filter(blocker=user, blocked_user_id__in=peer_ids)
+        .values_list("blocked_user_id", flat=True)
+    )
+    return {
+        "blocked_user_ids": blocked_user_ids,
+        "message_blocked_user_ids": message_blocked_user_ids,
+    }
 
 
 def get_conversation_by_id(
@@ -391,11 +488,19 @@ def get_conversation_by_id(
             qs = qs.select_related(
                 "user_a",
                 "user_a__profile",
+                "user_a__settings",
                 "user_b",
                 "user_b__profile",
+                "user_b__settings",
             ).prefetch_related(
-                "participants__user__profile",
-                "participants__gym",
+                Prefetch(
+                    "participants",
+                    queryset=ConversationParticipant.objects.select_related(
+                        "user__profile",
+                        "user__settings",
+                        "gym",
+                    ),
+                )
             )
         else:
             qs = qs.only("id", "conversation_type", "user_a_id", "user_b_id", "gym_a_id", "gym_b_id")
@@ -440,16 +545,25 @@ def list_conversation_messages(
     before: Optional[str] = None,
     after: Optional[str] = None,
     order: str = "asc",
+    pin_session_active: Optional[bool] = None,
 ) -> QuerySet[EncryptedMessage]:
     """
     Retrieves encrypted messages for a conversation for client decryption & new-device history sync.
-    Supports optional `before` / `after` cursors and `order` ('asc' default or 'desc' for newest-first).
+    - Excludes messages hidden for the requesting user (block on getting messages / user block).
+    - If the conversation is personal E2EE (user_to_user) and the user's 7-day Pin Code session is not active,
+      withholds all E2EE message history and new messages until Pin Code is activated.
     """
     conversation = get_conversation_by_id(conversation_id, user, gym=gym, prefetch_participants=False)
 
+    if conversation.conversation_type == ConversationTypeEnum.USER_TO_USER and not gym:
+        if pin_session_active is None:
+            pin_session_active = is_pin_session_active(user)
+        if not pin_session_active:
+            return EncryptedMessage.objects.none()
+
     qs = (
         EncryptedMessage.objects.filter(conversation=conversation)
-        .select_related("sender_user", "sender_gym")
+        .select_related("sender_user", "sender_user__settings", "sender_gym")
         .only(
             "id",
             "conversation_id",
@@ -458,6 +572,8 @@ def list_conversation_messages(
             "sender_user__id",
             "sender_user__first_name",
             "sender_user__last_name",
+            "sender_user__status",
+            "sender_user__settings__is_deactivated",
             "sender_gym_id",
             "sender_gym__id",
             "sender_gym__name",
@@ -476,6 +592,9 @@ def list_conversation_messages(
         )
     )
 
+    if not gym:
+        qs = qs.exclude(hidden_for_user=user)
+
     if before:
         before_ts = _resolve_message_cursor_timestamp(conversation, before)
         qs = qs.filter(sent_at__lt=before_ts)
@@ -487,6 +606,54 @@ def list_conversation_messages(
     return qs.order_by(ordering)[:limit]
 
 
+def get_unread_conversations_count(
+    user: User,
+    gym: Optional[Gym] = None,
+    pin_session_active: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Calculates the browser tab and message menu badge indication:
+    Number of message indication = total user conversations (in Inbox) with new/unread messages.
+    Excludes Archived, Spam, and Requests containers.
+    Excludes personal E2EE conversations while the user's Pin Code session is locked.
+    """
+    if gym:
+        qs = ConversationParticipant.objects.filter(
+            gym=gym,
+            container=ConversationContainerEnum.INBOX,
+            unread_count__gt=0,
+        )
+        pin_locked = False
+    else:
+        if pin_session_active is None:
+            pin_session_active = is_pin_session_active(user)
+        pin_locked = not pin_session_active
+        qs = ConversationParticipant.objects.filter(
+            user=user,
+            container=ConversationContainerEnum.INBOX,
+            unread_count__gt=0,
+        )
+        if pin_locked:
+            qs = qs.exclude(conversation__conversation_type=ConversationTypeEnum.USER_TO_USER)
+
+    count = qs.count()
+    return {
+        "unread_conversations_count": count,
+        "unread_conversations": count,
+        "browser_tab_title": f"Manygym ({count})" if count > 0 else "Manygym",
+        "pin_locked": pin_locked,
+    }
+
+
+def list_message_blocked_users(user: User) -> QuerySet[UserMessageBlock]:
+    """Lists users blocked solely from delivering messages to `user`."""
+    return (
+        UserMessageBlock.objects.filter(blocker=user)
+        .select_related("blocked_user", "blocked_user__profile")
+        .order_by("-created_at")
+    )
+
+
 def search_chat_history(
     user: User,
     tokens: Optional[List[str]] = None,
@@ -496,11 +663,13 @@ def search_chat_history(
     match_mode: str = "all",
     limit: int = 20,
     matches_per_chat: int = 5,
+    pin_session_active: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     WhatsApp-style chat history search across conversations:
     - Personal E2EE chats: matches blinded HMAC-SHA256 keyword `tokens`.
     - Non-E2EE Gym chats (user_to_gym, gym_to_gym): also supports plain keyword `query` (`q`).
+    Respects Pin Code session lock and hidden messages.
     """
     cleaned_tokens: List[str] = []
     seen = set()
@@ -534,6 +703,9 @@ def search_chat_history(
     target_conv = None
     if conversation_id:
         target_conv = get_conversation_by_id(str(conversation_id), user, gym=gym, prefetch_participants=False)
+
+    if not gym and pin_session_active is None:
+        pin_session_active = is_pin_session_active(user)
 
     # Scope to conversations accessible by the user (or active gym context)
     if gym:
@@ -583,6 +755,10 @@ def search_chat_history(
         matching_id_filter |= Q(id__in=plain_qs.values("id"))
 
     base_msg_qs = EncryptedMessage.objects.filter(matching_id_filter)
+    if not gym:
+        base_msg_qs = base_msg_qs.exclude(hidden_for_user=user)
+        if not pin_session_active:
+            base_msg_qs = base_msg_qs.exclude(conversation__conversation_type=ConversationTypeEnum.USER_TO_USER)
 
     # Aggregate matches per conversation ordered by latest match timestamp
     conv_aggs = list(
@@ -609,14 +785,22 @@ def search_chat_history(
         .select_related(
             "user_a",
             "user_a__profile",
+            "user_a__settings",
             "user_b",
             "user_b__profile",
+            "user_b__settings",
             "gym_a",
             "gym_b",
         )
         .prefetch_related(
-            "participants__user__profile",
-            "participants__gym",
+            Prefetch(
+                "participants",
+                queryset=ConversationParticipant.objects.select_related(
+                    "user__profile",
+                    "user__settings",
+                    "gym",
+                ),
+            )
         )
     )
     conv_map = {c.id: c for c in conv_objs}
@@ -624,7 +808,7 @@ def search_chat_history(
     # Fetch matching messages across the top conversations in 1 query
     matched_messages = list(
         base_msg_qs.filter(conversation_id__in=top_conv_ids)
-        .select_related("sender_user", "sender_gym")
+        .select_related("sender_user", "sender_user__settings", "sender_gym")
         .order_by("-sent_at")
     )
 

@@ -170,11 +170,15 @@ def hybrid_decrypt(
 _FIVE_DIGIT_PIN_RE = re.compile(r"^\d{5}$")
 
 
-def validate_recovery_code(code: str) -> str:
-    """Validates that a Messenger-style recovery code is strictly a 5-digit numeric string."""
+def validate_pin_code(code: str) -> str:
+    """Validates that a Pin Code is strictly a 5-digit numeric string."""
     if not isinstance(code, str) or not _FIVE_DIGIT_PIN_RE.match(code):
-        raise DomainValidationError("Recovery code must be a 5-digit number (e.g., '12345').")
+        raise DomainValidationError("Pin Code must be a 5-digit number (e.g., '12345').")
     return code
+
+
+# Backward-compatible alias
+validate_recovery_code = validate_pin_code
 
 
 def derive_backup_keys(

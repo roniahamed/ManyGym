@@ -65,7 +65,7 @@ def get_user_about_profile(
     # Check blocking & privacy if viewing someone else's profile
     if requesting_user and requesting_user.is_authenticated and requesting_user.id != user.id:
         if UserBlockedUser.objects.filter(blocker=user, blocked_user=requesting_user).exists():
-            raise PermissionDeniedError("You have been blocked by this user.")
+            raise ResourceNotFoundError("This page isn't available.")
 
     profile = getattr(user, "profile", None)
     if profile and profile.is_private:

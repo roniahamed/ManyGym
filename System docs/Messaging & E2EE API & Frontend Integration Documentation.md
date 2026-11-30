@@ -47,11 +47,22 @@
    - Do not create a dedicated page.
    - Open an offcanvas or modal from the messaging inbox / "New Message" button and call `GET /api/v1/messaging/people/search/`.
    - Results are strictly scoped to the user's **Follows + Followers**.
-2. **Messenger-Style 5-Digit Recovery Code Flow:**
-   - **First Device / Setup:** Prompt the user to set a 5-digit numeric recovery code (`"pin_length": 5`) via `POST /api/v1/messaging/keys/backup/`.
-   - **New Device Login:** Check `GET /api/v1/messaging/keys/backup/status/`. If `has_backup` is `true`, prompt for the 5-digit recovery code and call `POST /api/v1/messaging/keys/backup/restore/` (optionally passing new device key fields to register the device in the same request).
-   - **Message History Sync:** Fetch conversations via `GET /api/v1/messaging/conversations/` and paginate stored messages via `GET /api/v1/messaging/conversations/{conversation_id}/messages/` using `order=desc` and `before`/`after` cursors, decrypting locally with the restored keys.
-3. **WhatsApp-Style Chat History Search:**
+2. **Messenger-Style 5-Digit Pin Code Flow (7-Day Session):**
+   - **First Device / Setup (Set Once):** Prompt the user to set a 5-digit numeric Pin Code (`"pin_length": 5`) via `POST /api/v1/messaging/keys/backup/` using `"pin_code"`. A Pin Code can be set only once; subsequent setup calls return `409 Conflict`.
+   - **7-Day Pin Code Session & Pending Messages:** Check `GET /api/v1/messaging/keys/backup/status/`. If `has_pin_code` is `true` and `pin_session_active` is `false` (`pin_required: true`), hide all E2EE message history and new incoming messages (`GET /messages/` returns `[]` and conversations show `pin_locked: true`). Incoming messages are automatically backed up on the server. Prompt for the 5-digit Pin Code and call `POST /api/v1/messaging/keys/backup/verify-pin/` (or `/restore/`) to activate a 7-day session for the device/token — all pending incoming messages and history immediately appear.
+   - **Forgot Pin Code (Mail OTP Reset):** Call `POST /api/v1/messaging/keys/backup/forgot-pin/` to send a 6-digit Mail OTP, optionally verify with `POST /api/v1/messaging/keys/backup/verify-reset-otp/`, and reset via `POST /api/v1/messaging/keys/backup/reset-pin/`.
+   - **Message History Sync:** Fetch conversations via `GET /api/v1/messaging/conversations/?container=inbox|archived|spam|requests` and paginate stored messages via `GET /api/v1/messaging/conversations/{conversation_id}/messages/` using `order=desc` and `before`/`after` cursors, decrypting locally with the restored keys.
+3. **Browser Tab & Message Menu Badge (`Manygym (N)`):**
+   - Poll `GET /api/v1/messaging/unread-count/` and listen to WebSocket `incoming_notification`, `unread_count_update`, and `pin_activated` events.
+   - `unread_conversations_count` = total Inbox conversations with unread messages (excludes `archived`, `spam`, `requests`, and locked E2EE conversations). Update browser tab title using `browser_tab_title` (e.g. `"Manygym (1)"` or `"Manygym"`).
+4. **Containers, Blocking, Deactivated & Deleted Account UI Rules:**
+   - **Containers (`inbox`, `archived`, `spam`, `requests`):** Users can move conversations between `inbox`, `archived`, and `spam` via `POST /conversations/{id}/move/` (manual transfer into `requests` is rejected). New messages in `archived`, `spam`, or `requests` still arrive silently without push/WS notifications. When `who_can_message` is `"everyone"`, first messages from non-followers/non-followed users go to `requests`.
+   - **Block on Getting Messages (Message-Only Block):** `POST /conversations/{id}/block-messages/` or `POST /message-blocks/` prevents receiving new messages from that user while still allowing them to view profiles and send messages (silently dropped for recipient).
+   - **Someone Blocked Me:** Same messaging flow as Message-Only Block (can still type and send, recipient does not receive). Clicking "View profile" (`/users/{id}/profile/about/`) returns `404 Not Found` (broken page link).
+   - **I Blocked Someone:** Conversation returns `can_send_message: false`, `is_blocked_by_me: true`, `disabled_reason: "You have blocked this person. Click here to unblock."` — hide the message input box and render that notice with an unblock action.
+   - **Deactivated Account:** History stays intact; `other_party` shows `"name": "Manygym user"`, `"avatar_url": null`, `"can_view_profile": false`, `"can_send_message": false`, `"disabled_reason": "You can’t send messages to this user right now."` — hide input box and View Profile button.
+   - **Deleted Account:** All conversations and message history are deleted immediately.
+5. **WhatsApp-Style Chat History Search:**
    - Generate blinded HMAC-SHA256 keyword tokens client-side using the restored `search_key`.
    - Call `GET` or `POST /api/v1/messaging/messages/search/` to receive conversations grouped with `match_count`, `latest_match_at`, and matched encrypted messages, then decrypt and highlight matches locally.
 
@@ -218,10 +229,17 @@
 
 ---
 
-## 4. Messenger-Style 5-Digit Recovery Code Backup & New Device Restore (Personal Profile Only)
+## 4. Messenger-Style 5-Digit Pin Code Backup, 7-Day Session & Forgot Pin Code (Personal Profile Only)
 
-- **Personal Profiles (`user_to_user`)** use End-to-End Encryption with a 5-digit numeric recovery code (`UserE2EEBackup`).
-- **Gym Profiles (`user_to_gym`, `gym_to_gym`)** do **not** require End-to-End Encryption or recovery codes. Authorized Gym owners and staff access Gym chat history directly from any device using standard `message` payloads. Passing `gym_id` / `X-Gym-Context` to `/keys/backup/*` returns `400 Bad Request`.
+- **Personal Profiles (`user_to_user`)** use End-to-End Encryption with a 5-digit numeric **Pin Code** (`UserE2EEBackup`), settable **only once** (`409 Conflict` if already configured).
+- **7-Day Session Lifetime:** Once activated, the Pin Code session lasts **7 days** per `device_id`/token. Until activated (or after 7 days), E2EE personal messages (history and pending incoming messages) are withheld while the server continues to back up incoming messages automatically.
+- **Forgot Pin Code (Mail OTP):**
+  - `POST /api/v1/messaging/keys/backup/forgot-pin/` — sends a 6-digit Mail OTP to the user's email.
+  - `POST /api/v1/messaging/keys/backup/verify-reset-otp/` — validates `{ "otp_code": "123456" }`.
+  - `POST /api/v1/messaging/keys/backup/reset-pin/` — validates `{ "otp_code": "123456", "new_pin_code": "67890" }`, resets the Pin Code, invalidates old sessions, and starts a new 7-day session.
+- **Change Pin Code (`POST /api/v1/messaging/keys/backup/change-code/`):** Disabled (`400 Bad Request`) because Pin Code can only be set once and is reset via Mail OTP.
+- **Verify Pin Code (`POST /api/v1/messaging/keys/backup/verify-pin/` or `/restore/`):** Accepts `"pin_code"` (or backward-compatible `"recovery_code"` alias) or `"auth_proof"`, activates the 7-day session, and unlocks all pending messages.
+- **Gym Profiles (`user_to_gym`, `gym_to_gym`)** do **not** require End-to-End Encryption or Pin Codes. Authorized Gym owners and staff access Gym chat history directly from any device using standard `message` payloads. Passing `gym_id` / `X-Gym-Context` to `/keys/backup/*` returns `400 Bad Request`.
 
 ### 4.1. Get E2EE Backup Status
 
@@ -844,6 +862,38 @@ Returns the same single Conversation object structure as `GET /api/v1/messaging/
 - **Query Parameters:**
   - `gym_id` (`string (uuid)`, optional): Optional Gym context UUID.
 - **Response (200 OK):** Returns the single Conversation object structure as `GET /api/v1/messaging/conversations/`.
+
+### 6.4. Move Conversation Between Containers (Inbox / Archived / Spam)
+
+- **Endpoint:** `POST` / `PATCH /api/v1/messaging/conversations/{conversation_id}/move/` (or `/container/`)
+- **Body:** `{"container": "archived"}` (`"inbox"`, `"archived"`, or `"spam"`; `"requests"` is rejected with `400 Bad Request`).
+
+### 6.5. Accept Message Request
+
+- **Endpoint:** `POST /api/v1/messaging/conversations/{conversation_id}/accept-request/`
+- **Behavior:** Moves a conversation from `"requests"` to `"inbox"`.
+
+### 6.6. Unread Conversations Badge Count (Browser Tab / Message Menu Icon)
+
+- **Endpoint:** `GET /api/v1/messaging/unread-count/`
+- **Response (200 OK):**
+```json
+{
+  "unread_conversations_count": 1,
+  "unread_conversations": 1,
+  "browser_tab_title": "Manygym (1)",
+  "pin_locked": false
+}
+```
+
+### 6.7. Block on Getting Messages (Message-Only Block)
+
+- **Endpoints:**
+  - `GET /api/v1/messaging/message-blocks/` — list users blocked on getting messages.
+  - `POST /api/v1/messaging/message-blocks/` — `{"user_id": "<uuid>"}`
+  - `DELETE /api/v1/messaging/message-blocks/{user_id}/`
+  - `POST /api/v1/messaging/conversations/{conversation_id}/block-messages/`
+  - `DELETE /api/v1/messaging/conversations/{conversation_id}/block-messages/`
 
 ---
 

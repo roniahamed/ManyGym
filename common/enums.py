@@ -361,6 +361,14 @@ class ConversationTypeEnum(models.TextChoices):
     GYM_TO_GYM = "gym_to_gym", "Gym to Gym"
 
 
+class ConversationContainerEnum(models.TextChoices):
+    """Storage containers for a participant's conversations."""
+    INBOX = "inbox", "Inbox"
+    ARCHIVED = "archived", "Archived"
+    SPAM = "spam", "Spam"
+    REQUESTS = "requests", "Requests"
+
+
 class MessageSenderTypeEnum(models.TextChoices):
     """Identifies whether a message was authored as an individual user or under a gym identity."""
     USER = "user", "User"

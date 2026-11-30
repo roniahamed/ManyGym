@@ -1172,10 +1172,11 @@ class TestUserSettingsWorstCaseAdversarialScenarios:
         res_af = alice_client.get(reverse("user-followers-list", kwargs={"user_id": user_bob.id}))
         assert res_af.status_code == status.HTTP_403_FORBIDDEN
 
-        # 5. Messaging is forbidden in both directions
-        with pytest.raises(PermissionDeniedError, match="blocked from messaging"):
+        # 5. Neither can initiate messaging while mutually blocked
+        from common.exceptions import DomainValidationError
+        with pytest.raises(DomainValidationError, match="blocked this person"):
             get_or_create_user_to_user_conversation(user_alice, user_bob)
-        with pytest.raises(PermissionDeniedError, match="blocked from messaging"):
+        with pytest.raises(DomainValidationError, match="blocked this person"):
             get_or_create_user_to_user_conversation(user_bob, user_alice)
 
         # 6. Alice unblocks Bob

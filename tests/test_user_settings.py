@@ -273,10 +273,13 @@ class TestUserAudienceAndPrivacySettings:
         conv = get_or_create_user_to_user_conversation(user_bob, user_alice)
         assert conv is not None
 
-        # 3. Blocked user cannot message
+        # 3. Blocker cannot message blocked user; blocked user can send ('Someone blocked me' flow)
+        #    while blocker does not receive those messages
         UserBlockedUser.objects.create(blocker=user_alice, blocked_user=user_bob)
-        with pytest.raises(PermissionDeniedError, match="blocked from messaging"):
-            get_or_create_user_to_user_conversation(user_bob, user_alice)
+        with pytest.raises(DomainValidationError, match="blocked this person"):
+            get_or_create_user_to_user_conversation(user_alice, user_bob)
+        conv_blocked = get_or_create_user_to_user_conversation(user_bob, user_alice)
+        assert conv_blocked is not None
 
     def test_who_can_follow_friends_of_friends_policy(self, alice_client, bob_client, user_alice, user_bob, user_charlie):
         # Alice restricts who can follow to friends_of_friends

@@ -15,10 +15,12 @@ from apps.messaging.rest_api.v1.serializers import (
 )
 from apps.messaging.selectors import (
     get_conversation_by_id,
+    get_conversation_block_context,
     list_conversation_messages,
     search_chat_history,
 )
 from apps.messaging.services import (
+    is_pin_session_active,
     mark_conversation_as_read,
     send_encrypted_message,
     index_message_search_tokens,
@@ -62,6 +64,7 @@ class ConversationMessagesView(APIView):
         before = request.query_params.get("before")
         after = request.query_params.get("after")
         order = request.query_params.get("order", "asc")
+        pin_session_active = True if gym else is_pin_session_active(request.user, request=request)
         messages = list_conversation_messages(
             str(conversation_id),
             request.user,
@@ -70,6 +73,7 @@ class ConversationMessagesView(APIView):
             before=before,
             after=after,
             order=order,
+            pin_session_active=pin_session_active,
         )
         serializer = EncryptedMessageSerializer(messages, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -170,12 +174,19 @@ class ChatHistorySearchView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
-    def _serialize_search_response(self, request, gym, search_result):
+    def _serialize_search_response(self, request, gym, search_result, pin_session_active=True):
+        convs = [entry["conversation"] for entry in search_result["results"]]
+        block_ctx = get_conversation_block_context(request.user, convs, gym=gym)
         serialized_groups = []
         for entry in search_result["results"]:
             conv_data = ConversationListSerializer(
                 entry["conversation"],
-                context={"request": request, "gym": gym},
+                context={
+                    "request": request,
+                    "gym": gym,
+                    "pin_session_active": pin_session_active,
+                    **block_ctx,
+                },
             ).data
             matches_data = EncryptedMessageSerializer(entry["matches"], many=True).data
             serialized_groups.append(
@@ -244,6 +255,7 @@ class ChatHistorySearchView(APIView):
         data = serializer.validated_data
 
         gym = resolve_gym_context(request)
+        pin_session_active = True if gym else is_pin_session_active(request.user, request=request)
         result = search_chat_history(
             user=request.user,
             tokens=data.get("tokens", []),
@@ -253,8 +265,9 @@ class ChatHistorySearchView(APIView):
             match_mode=data.get("match_mode", "all"),
             limit=data.get("limit", 20),
             matches_per_chat=data.get("matches_per_chat", 5),
+            pin_session_active=pin_session_active,
         )
-        return Response(self._serialize_search_response(request, gym, result), status=status.HTTP_200_OK)
+        return Response(self._serialize_search_response(request, gym, result, pin_session_active=pin_session_active), status=status.HTTP_200_OK)
 
     @extend_schema(
         tags=["Messaging"],
@@ -272,6 +285,7 @@ class ChatHistorySearchView(APIView):
         data = serializer.validated_data
 
         gym = resolve_gym_context(request)
+        pin_session_active = True if gym else is_pin_session_active(request.user, request=request)
         result = search_chat_history(
             user=request.user,
             tokens=data.get("tokens", []),
@@ -281,8 +295,9 @@ class ChatHistorySearchView(APIView):
             match_mode=data.get("match_mode", "all"),
             limit=data.get("limit", 20),
             matches_per_chat=data.get("matches_per_chat", 5),
+            pin_session_active=pin_session_active,
         )
-        return Response(self._serialize_search_response(request, gym, result), status=status.HTTP_200_OK)
+        return Response(self._serialize_search_response(request, gym, result, pin_session_active=pin_session_active), status=status.HTTP_200_OK)
 
 
 class ChatSearchIndexView(APIView):
