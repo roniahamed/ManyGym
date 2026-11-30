@@ -158,4 +158,4 @@ class TestUserProfilePictureAndCoverPhoto:
         assert bob_client.get(f"/api/v1/users/{alice.id}/profile/media/").status_code == status.HTTP_200_OK
 
         UserBlockedUser.objects.create(blocker=alice, blocked_user=bob)
-        assert bob_client.get(f"/api/v1/users/{alice.id}/profile/media/").status_code == status.HTTP_403_FORBIDDEN
+        assert bob_client.get(f"/api/v1/users/{alice.id}/profile/media/").status_code == status.HTTP_404_NOT_FOUND
