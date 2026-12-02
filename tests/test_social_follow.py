@@ -111,13 +111,20 @@ class TestUserFollowFlow:
         response = client_alice.post(f"/api/v1/users/{random_id}/follow/")
         assert response.status_code == status.HTTP_404_NOT_FOUND
 
-    def test_cannot_follow_private_user(self, client_alice, user_charlie):
+    def test_request_to_follow_private_user(self, client_alice, user_charlie):
         # Charlie is private
         response = client_alice.post(f"/api/v1/users/{user_charlie.id}/follow/")
-        assert response.status_code == status.HTTP_403_FORBIDDEN
-        data = response.json()
-        assert "private" in str(data).lower()
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["status"] == "pending"
         assert not UserFollow.objects.filter(followed_user=user_charlie).exists()
+
+    def test_remove_follower_preserves_reverse_follow(self, client_alice, user_alice, user_bob):
+        UserFollow.objects.create(follower=user_bob, followed_user=user_alice)
+        UserFollow.objects.create(follower=user_alice, followed_user=user_bob)
+        response = client_alice.delete(f"/api/v1/users/followers/{user_bob.id}/")
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+        assert not UserFollow.objects.filter(follower=user_bob, followed_user=user_alice).exists()
+        assert UserFollow.objects.filter(follower=user_alice, followed_user=user_bob).exists()
 
     def test_unfollow_user_success(self, client_alice, user_alice, user_bob):
         # Follow first
@@ -368,13 +375,14 @@ class TestUnifiedFollowAPI:
         response = client_alice.post("/api/v1/follows/", data=payload, format="json")
         assert response.status_code == status.HTTP_400_BAD_REQUEST
 
-    def test_unified_follow_private_user_rejected(self, client_alice, user_charlie):
+    def test_unified_follow_private_user_pending(self, client_alice, user_charlie):
         payload = {
             "target_type": "user",
             "target_id": str(user_charlie.id),
         }
         response = client_alice.post("/api/v1/follows/", data=payload, format="json")
-        assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["status"] == "pending"
 
     def test_auto_detect_follow_user_without_target_type(self, client_alice, user_alice, user_bob):
         # target_type is completely omitted! Auto-detected as user

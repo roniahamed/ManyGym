@@ -65,7 +65,7 @@ def is_friend_or_friend_of_friends(target_user: User, potential_follower: User) 
 @transaction.atomic
 def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserFollowRequest], bool]:
     """
-    Follows a target user if target user is active, not self, and not private.
+    Follows a target user when the target allows immediate follows.
     If target user requires confirmation/approval, creates or updates a UserFollowRequest with status='pending'.
     Returns (UserFollow | UserFollowRequest, created: bool).
     """
@@ -105,8 +105,6 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
         raise DomainValidationError("You cannot follow a user you have blocked. Unblock them first.")
 
     profile = getattr(target_user, "profile", None)
-    if profile and profile.is_private:
-        raise PermissionDeniedError("This user account is private.")
 
     # Check if already following
     existing_follow = UserFollow.objects.filter(
@@ -122,7 +120,7 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
             raise PermissionDeniedError("Only friends of friends can follow this user.")
 
     # Check if target user requires approval before accepting followers
-    if setting.require_follow_approval:
+    if setting.require_follow_approval or (profile and profile.is_private):
         pending_req = UserFollowRequest.objects.filter(
             requester=follower,
             target_user=target_user,
@@ -184,6 +182,16 @@ def unfollow_user(follower: User, target_user_id) -> bool:
         return True
 
     raise ResourceNotFoundError("You are not currently following this user.")
+
+
+@transaction.atomic
+def remove_follower(target_user: User, follower_id) -> None:
+    deleted, _ = UserFollow.objects.filter(
+        follower_id=follower_id, followed_user=target_user,
+    ).delete()
+    if not deleted:
+        raise ResourceNotFoundError("This user is not following you.")
+    UserFollowRequest.objects.filter(requester_id=follower_id, target_user=target_user).delete()
 
 
 @transaction.atomic

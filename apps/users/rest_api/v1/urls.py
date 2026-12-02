@@ -9,6 +9,7 @@ from apps.users.rest_api.v1.views import (
     UserProfileMeView,
     ChangePasswordView,
     UserFollowToggleView,
+    UserFollowerRemoveView,
     UserFollowersListView,
     UserFollowingListView,
     UnifiedFollowView,
@@ -65,6 +66,7 @@ urlpatterns = [
     path("<uuid:user_id>/follow/", UserFollowToggleView.as_view(), name="user-follow-toggle"),
     path("<uuid:user_id>/followers/", UserFollowersListView.as_view(), name="user-followers-list"),
     path("<uuid:user_id>/following/", UserFollowingListView.as_view(), name="user-following-list"),
+    path("followers/<uuid:user_id>/", UserFollowerRemoveView.as_view(), name="user-follower-remove"),
     path("followers/<uuid:user_id>/block/", UserFollowerBlockView.as_view(), name="user-follower-block"),
     # Follow Request routes
     path("follow-requests/", UserFollowRequestListView.as_view(), name="user-follow-requests-list"),

@@ -462,11 +462,11 @@ class TestAuthenticationAndPermissions:
         assert response.status_code == status.HTTP_403_FORBIDDEN
         assert "blocked" in response.json().get("message", "").lower()
 
-    def test_private_user_follow_rejected(self, client_alice, user_private):
+    def test_private_user_follow_pending(self, client_alice, user_private):
         payload = {"target_id": str(user_private.id)}
         response = client_alice.post("/api/v1/follows/", data=payload, format="json")
-        assert response.status_code == status.HTTP_403_FORBIDDEN
-        assert "private" in response.json().get("message", "").lower()
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["status"] == "pending"
 
 
 # =====================================================================

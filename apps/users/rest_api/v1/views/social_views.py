@@ -19,6 +19,7 @@ from apps.users.rest_api.v1.serializers import (
 from apps.users.services import (
     follow_user,
     unfollow_user,
+    remove_follower,
     accept_follow_request,
     reject_follow_request,
     cancel_follow_request,
@@ -58,13 +59,13 @@ class UserFollowToggleView(APIView):
         tags=["User Social & Follow"],
         summary="Follow a User",
         request=None,
-        description="Follows a target user if the target user account is public and active.",
+        description="Follows an eligible user or sends a request when approval is required.",
         responses={
             201: OpenApiResponse(response=UserFollowActionResponseSerializer, description="Successfully followed user."),
             200: OpenApiResponse(response=UserFollowActionResponseSerializer, description="Already following user."),
             400: OpenApiResponse(response=ErrorDetailSerializer, description="Invalid request (e.g. self-follow)."),
             401: OpenApiResponse(response=ErrorDetailSerializer, description="Authentication required."),
-            403: OpenApiResponse(response=ErrorDetailSerializer, description="Target user is private."),
+            403: OpenApiResponse(response=ErrorDetailSerializer, description="Following is restricted by blocking or audience settings."),
             404: OpenApiResponse(response=ErrorDetailSerializer, description="Target user not found."),
         },
     )
@@ -120,6 +121,15 @@ class UserFollowToggleView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+class UserFollowerRemoveView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(tags=["User Social & Follow"], summary="Remove a follower silently", responses={204: None})
+    def delete(self, request, user_id):
+        remove_follower(target_user=request.user, follower_id=user_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class UserFollowersListView(APIView):
@@ -232,7 +242,7 @@ Unified single endpoint to follow or unfollow any public User or Gym.
             200: OpenApiResponse(response=FollowActionResponseSerializer, description="Successfully unfollowed target or already following."),
             400: OpenApiResponse(response=ErrorDetailSerializer, description="Validation failure or self-follow attempt."),
             401: OpenApiResponse(response=ErrorDetailSerializer, description="Authentication required."),
-            403: OpenApiResponse(response=ErrorDetailSerializer, description="Target user is private or user is blocked by gym."),
+            403: OpenApiResponse(response=ErrorDetailSerializer, description="Following is restricted by blocking or audience settings."),
             404: OpenApiResponse(response=ErrorDetailSerializer, description="Target entity not found."),
         },
     )

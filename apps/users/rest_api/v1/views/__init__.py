@@ -20,6 +20,7 @@ from apps.users.rest_api.v1.views.profile_views import (
 )
 from apps.users.rest_api.v1.views.social_views import (
     UserFollowToggleView,
+    UserFollowerRemoveView,
     UserFollowersListView,
     UserFollowingListView,
     UnifiedFollowView,
@@ -65,6 +66,7 @@ __all__ = [
     "UserSocialLinkListCreateView",
     "UserSocialLinkDetailView",
     "UserFollowToggleView",
+    "UserFollowerRemoveView",
     "UserFollowersListView",
     "UserFollowingListView",
     "UnifiedFollowView",

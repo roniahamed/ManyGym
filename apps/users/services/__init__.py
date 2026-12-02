@@ -22,6 +22,7 @@ from apps.users.services.profile_services import (
 from apps.users.services.social_services import (
     follow_user,
     unfollow_user,
+    remove_follower,
     accept_follow_request,
     reject_follow_request,
     cancel_follow_request,
@@ -65,6 +66,7 @@ __all__ = [
     "delete_user_social_link",
     "follow_user",
     "unfollow_user",
+    "remove_follower",
     "accept_follow_request",
     "reject_follow_request",
     "cancel_follow_request",
