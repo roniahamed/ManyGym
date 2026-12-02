@@ -570,7 +570,7 @@ def list_gym_feed(
     - Otherwise: returns the personalized (or guest) global feed.
     """
     if gym is not None:
-        return _list_single_gym_feed(
+        qs = _list_single_gym_feed(
             gym=gym,
             is_member_or_staff=is_member_or_staff,
             privacy_filter=privacy_filter,
@@ -579,8 +579,8 @@ def list_gym_feed(
             is_repost=is_repost,
         )
 
-    if requesting_user and getattr(requesting_user, "is_authenticated", False):
-        return _list_personalized_feed(
+    elif requesting_user and getattr(requesting_user, "is_authenticated", False):
+        qs = _list_personalized_feed(
             requesting_user=requesting_user,
             feed_type=feed_type,
             privacy_filter=privacy_filter,
@@ -591,14 +591,21 @@ def list_gym_feed(
             social_ctx=social_ctx,
         )
 
-    return _list_guest_feed(
-        feed_type=feed_type,
-        privacy_filter=privacy_filter,
-        search=search,
-        owner_type=owner_type,
-        user_id=user_id,
-        is_repost=is_repost,
-    )
+    else:
+        return _list_guest_feed(
+            feed_type=feed_type,
+            privacy_filter=privacy_filter,
+            search=search,
+            owner_type=owner_type,
+            user_id=user_id,
+            is_repost=is_repost,
+        )
+
+    if requesting_user and requesting_user.is_authenticated:
+        muted = requesting_user.mute_preferences.filter(posts=True).values("target_id")
+        qs = qs.exclude(owner_type=PostOwnerTypeEnum.USER, author_user_id__in=muted)
+        qs = qs.exclude(source_post__owner_type=PostOwnerTypeEnum.USER, source_post__author_user_id__in=muted)
+    return qs
 
 
 def list_my_posts(

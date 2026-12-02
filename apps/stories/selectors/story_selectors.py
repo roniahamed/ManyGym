@@ -19,6 +19,7 @@ from apps.stories.permissions import (
 from apps.users.models import User, UserBlockedUser, UserFollow
 from common.enums import (
     FeedTypeEnum,
+    PostOwnerTypeEnum,
     StaffStatus,
     StoryOwnerTypeEnum,
     StoryPrivacyEnum,
@@ -229,6 +230,10 @@ def list_active_stories(
         )
         return qs.order_by("-published_at")
 
+    preferences = requesting_user.mute_preferences
+    qs = qs.exclude(owner_type=StoryOwnerTypeEnum.USER, user_id__in=preferences.filter(moments=True).values("target_id"))
+    qs = qs.exclude(source_post__owner_type=PostOwnerTypeEnum.USER,
+                    source_post__author_user_id__in=preferences.filter(posts=True).values("target_id"))
     social_ctx = _get_story_social_context(requesting_user)
     staff_or_owned_gym_ids = social_ctx["staff_or_owned_gym_ids"]
     member_gym_ids = social_ctx["member_gym_ids"]

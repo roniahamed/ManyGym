@@ -1,4 +1,5 @@
 from django.urls import path
+from apps.users.rest_api.v1.views.mute_views import UserMuteView
 from apps.users.rest_api.v1.views import (
     RegisterView,
     VerifySignupOTPView,
@@ -61,6 +62,7 @@ urlpatterns = [
     path("<uuid:user_id>/about/", UserPublicAboutView.as_view(), name="user-public-about"),
     path("<uuid:user_id>/profile/media/", UserPublicMediaView.as_view(), name="user-public-profile-media"),
     path("<uuid:user_id>/media/", UserPublicMediaView.as_view(), name="user-public-media"),
+    path("<uuid:user_id>/mute/", UserMuteView.as_view(), name="user-mute"),
     # Social follow routes
     path("follow/", UnifiedFollowView.as_view(), name="user-unified-follow"),
     path("<uuid:user_id>/follow/", UserFollowToggleView.as_view(), name="user-follow-toggle"),

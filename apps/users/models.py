@@ -610,3 +610,16 @@ class UserDevice(models.Model):
     def __str__(self):
         return f"{self.user.email} - {self.device_name or self.device_id}"
 
+
+
+class UserMute(models.Model):
+    viewer = models.ForeignKey(User, on_delete=models.CASCADE, related_name="mute_preferences")
+    target = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
+    posts = models.BooleanField(default=False)
+    moments = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["viewer", "target"], name="unique_user_mute"),
+            models.CheckConstraint(condition=~models.Q(viewer=models.F("target")), name="no_self_mute"),
+        ]
