@@ -267,14 +267,22 @@ def resolve_target_entity(target_id, target_type=None) -> ResolvedTarget:
 
     if resolved_type == "user":
         user = (
-            User.objects.select_related("profile")
+            User.objects.select_related("profile", "settings")
             .only(
                 "id",
                 "first_name",
                 "last_name",
+                "status",
                 "is_active",
                 "profile__id",
                 "profile__is_private",
+                "settings__id",
+                "settings__who_can_follow",
+                "settings__who_can_see_followers",
+                "settings__who_can_see_following",
+                "settings__require_follow_approval",
+                "settings__is_deactivated",
+                "settings__is_deleted",
             )
             .filter(id=target_uuid)
             .first()
@@ -303,14 +311,22 @@ def resolve_target_entity(target_id, target_type=None) -> ResolvedTarget:
         return ResolvedTarget("gym", target_uuid, gym)
 
     user = (
-        User.objects.select_related("profile")
+        User.objects.select_related("profile", "settings")
         .only(
             "id",
             "first_name",
             "last_name",
+            "status",
             "is_active",
             "profile__id",
             "profile__is_private",
+            "settings__id",
+            "settings__who_can_follow",
+            "settings__who_can_see_followers",
+            "settings__who_can_see_following",
+            "settings__require_follow_approval",
+            "settings__is_deactivated",
+            "settings__is_deleted",
         )
         .filter(id=target_uuid)
         .first()

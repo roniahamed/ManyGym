@@ -62,13 +62,14 @@ def is_friend_or_friend_of_friends(target_user: User, potential_follower: User) 
     ).exists()
 
 
-def _notify_new_follower(follow):
+def _notify_new_follower(follow, skip_block_check: bool = False):
     from apps.notifications.services import send_notification
 
     send_notification(
         follow.followed_user, "follow", "New follower", "You have a new follower.",
         actor=follow.follower, target_type="user", target_id=str(follow.follower_id),
         event_key=f"follow:{follow.pk}",
+        skip_block_check=skip_block_check,
     )
 
 
@@ -102,16 +103,27 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
     if not getattr(target_user, "is_active", True):
         raise ResourceNotFoundError("Target user not found or is inactive.")
 
-    setting = target_user.get_settings()
+    settings_field = User._meta.get_field("settings")
+    setting = (
+        settings_field.get_cached_value(target_user, default=None)
+        if settings_field.is_cached(target_user)
+        else None
+    ) or target_user.get_settings()
     if setting.is_deleted:
         raise ResourceNotFoundError("Target user not found.")
     if setting.is_deactivated:
         raise DomainValidationError("This user account is deactivated.")
 
     from apps.users.models import UserBlockedUser
-    if UserBlockedUser.objects.filter(blocker=target_user, blocked_user=follower).exists():
+    blocker_ids = set(
+        UserBlockedUser.objects.filter(
+            models.Q(blocker=target_user, blocked_user=follower)
+            | models.Q(blocker=follower, blocked_user=target_user)
+        ).values_list("blocker_id", flat=True)[:2]
+    )
+    if target_user.id in blocker_ids:
         raise PermissionDeniedError("You have been blocked by this user.")
-    if UserBlockedUser.objects.filter(blocker=follower, blocked_user=target_user).exists():
+    if follower.id in blocker_ids:
         raise DomainValidationError("You cannot follow a user you have blocked. Unblock them first.")
 
     profile = getattr(target_user, "profile", None)
@@ -150,13 +162,24 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
                           action_url="/api/v1/users/follow-requests/", event_key=f"follow_requested:{req_obj.id}")
         return req_obj, created
 
-    # Automatic follow (default)
-    follow_instance, created = UserFollow.objects.get_or_create(
-        follower=follower,
-        followed_user=target_user,
-    )
+    # Automatic follow (default) — existing_follow was already checked above
+    from django.db import IntegrityError
+    try:
+        with transaction.atomic():
+            follow_instance = UserFollow.objects.create(
+                follower=follower,
+                followed_user=target_user,
+            )
+        created = True
+    except IntegrityError:
+        follow_instance = UserFollow.objects.get(
+            follower=follower,
+            followed_user=target_user,
+        )
+        created = False
+
     if created:
-        _notify_new_follower(follow_instance)
+        _notify_new_follower(follow_instance, skip_block_check=True)
     # Clean up any lingering request
     UserFollowRequest.objects.filter(
         requester=follower,

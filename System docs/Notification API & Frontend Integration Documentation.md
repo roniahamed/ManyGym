@@ -145,7 +145,13 @@ New items include `notification_type`, `target_type`, `target_id` and `action_ur
 | `gym_invite` | `gym` | `gym_id`, `role_id`, `role_name`, `assignment_id` |
 | `workout_assigned` | `routine_assignment` | Open `/api/v1/me/routines/{target_id}/`. |
 | `diet_assigned` | `diet_assignment` | Open `/api/v1/me/diet-plans/{target_id}/`. |
-| `follow`, `system` | Producer-defined | Use the supplied target and data. |
+| `follow` | `user` | Follower ID in `target_id`. |
+| `post_shared`, `story_shared` | `post`, `story` | Newly created share ID in `target_id`; original selection in `source_post_id` or `source_story_id`. |
+| `member_invitation`, `new_enquiry` | `member`, `enquiry` | `gym_id`; invitations also include `actor_gym_id`. |
+| `membership_expiring`, `membership_expired` | `subscription` | `gym_id`, `member_id`, `end_date` (YYYY-MM-DD). |
+| `system` | Producer-defined | Use the supplied target and data. |
+
+[New notification types, changed triggers and Moment share payloads](Notification%20Events%20-%20Frontend%20Integration.md)
 
 ## Request actions
 
@@ -310,11 +316,11 @@ GET `preferences/` takes no body and returns an array with all 18 category/chann
 
 | Category | Notification types |
 | --- | --- |
-| `post_activity` | `post_liked`, `reaction`, `comment`, `comment_reply` |
+| `post_activity` | `post_liked`, `reaction`, `comment`, `comment_reply`, `post_shared`, `story_shared` |
 | `follows` | `follow`, `follow_requested` |
 | `mentions` | `mention_requested` |
 | `assignments` | `workout_assigned`, `diet_assigned` |
-| `gym_activity` | `gym_invite`, `member_request`, `member_request_accepted`, `member_request_rejected` |
+| `gym_activity` | `gym_invite`, `member_request`, `member_request_accepted`, `member_request_rejected`, `member_invitation`, `new_enquiry`, `membership_expiring`, `membership_expired` |
 | `system` | `system` |
 
 **GET response excerpt, 200** — `[{"category":"mentions","channel":"email","enabled":false}]`.

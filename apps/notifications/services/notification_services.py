@@ -121,6 +121,7 @@ def send_notification(
     send_push: bool = True,
     event_key: Optional[str] = None,
     occurred_at: Optional[datetime.datetime] = None,
+    skip_block_check: bool = False,
 ) -> Optional[Notification]:
     """
     Universal in-app and push notification dispatcher.
@@ -150,17 +151,18 @@ def send_notification(
 
     # 4. Social Privacy Blocklist Checks (applies to user social actions and join requests)
     if actor is not None and notification_type in SOCIAL_NOTIFICATION_TYPES:
-        is_blocked = UserBlockedUser.objects.filter(
-            models.Q(blocker=recipient, blocked_user=actor) |
-            models.Q(blocker=actor, blocked_user=recipient)
-        ).exists()
-        if is_blocked:
-            logger.debug(
-                "Suppressed notification due to blocklist between recipient %s and actor %s",
-                recipient.id,
-                actor.id,
-            )
-            return None
+        if not skip_block_check:
+            is_blocked = UserBlockedUser.objects.filter(
+                models.Q(blocker=recipient, blocked_user=actor) |
+                models.Q(blocker=actor, blocked_user=recipient)
+            ).exists()
+            if is_blocked:
+                logger.debug(
+                    "Suppressed notification due to blocklist between recipient %s and actor %s",
+                    recipient.id,
+                    actor.id,
+                )
+                return None
 
         # Check gym blocklist if gym workspace is present
         target_gym = gym or actor_gym
