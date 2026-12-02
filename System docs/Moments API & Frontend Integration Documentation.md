@@ -1,321 +1,572 @@
-# Moments (Stories) API & Frontend Integration Documentation
+# Moments API · Frontend integration
 
-## 1. General Configuration
+Personal and gym profiles use `/api/v1/moments/`. The legacy base `/api/v1/stories/` serves the same routes. Paths below are relative to the Moments base unless they start with `/api/`. Send `Authorization: Bearer <access_token>` for authenticated operations. For public reads, include the token to get the viewer’s own access, reply, view and reaction state. Use JSON for requests and responses, and multipart form data for binary uploads. GET requests have no body.
 
-- **Primary Base URL:** `/api/v1/moments/`
-- **Legacy Backward-Compatible Base URL:** `/api/v1/stories/`
-- **Authentication:** Bearer JWT Token (`Authorization: Bearer <access_token>`)
-- **Accepted Request Formats:** `multipart/form-data`, `application/x-www-form-urlencoded`, `application/json`
-- **Response Format:** `application/json`
-- **Standard Headers:**
-  - `Authorization: Bearer <access_token>` (Required for create, reply, update, delete, `my`, `view`, `viewers`; optional for `list`, `tray`, `detail`)
-  - `Accept: application/json`
-  - `Content-Type: application/json` (or `multipart/form-data` for file upload)
-  - `X-Gym-Context: <gym_uuid>` (Optional fallback header when the JWT token does not carry `gym_id`)
+## Publish, read and manage Moments
 
-### Automatic Token Context & Read-Only Fields
+| Method and path | Access | Request | Success response |
+|---|---|---|---|
+| POST base | Signed in | Create payload below | 201 Moment |
+| GET base | Public read | Optional query: `owner_type` (user/gym), `user_id`, `gym_id`, `privacy`, `feed_type` (all/followed/connected/public), `page`, `page_size` | 200 page of Moments, newest first |
+| GET `my/` | Active profile | Optional `include_expired` (default false), `include_archived` (default true), `page`, `page_size` | 200 page of owned Moments |
+| GET `{moment_id}/` | Viewer with access | Optional `mark_viewed=true` records an authenticated view | 200 Moment |
+| PATCH `{moment_id}/` | Owner or gym manager | Update payload below | 200 updated Moment |
+| DELETE `{moment_id}/` | Owner or gym manager | No body | 200 deletion response |
 
-| Field | Source | Behavior |
-| :--- | :--- | :--- |
-| `owner_type` | Bearer JWT (`context_type`) or `X-Gym-Context` | Read-only. Automatically set to `"user"` (personal context) or `"gym"` (gym context). Cannot be overridden in request payload. |
-| `user_id` | Bearer JWT (`user_id`) | Read-only. Always taken from the authenticated user (author for user moments, uploader/staff for gym moments). |
-| `gym_id` | Bearer JWT (`gym_id`) or `X-Gym-Context` | Read-only. Populated when `owner_type` is `"gym"`; `null` when `owner_type` is `"user"`. |
-| `media_type` | Uploaded file / `media_url` / `source_post_id` | Read-only. Auto-detected as `"picture"` or `"video"` from file extension, MIME type, URL path extension, or source post attachment. |
-
----
-
-## 2. Frontend UI Architecture & UX Guidelines
-
-### 2.1. Why There Is "No Need for a 'My Moments' Button"
-
-In modern social apps (such as Instagram or Snapchat), active ephemeral content is seamlessly unified within the **Moment Tray**:
-- The **Moment Tray** (`GET /api/v1/moments/tray/`) evaluates the authenticated requesting user's identity and places the user's own active moments as the **very first item (index `0`)** in the array.
-- The user's bucket contains `"is_self": true`.
-- Other creators' buckets contain `"is_self": false`.
-- **Frontend Recommendation:** Display the user's profile avatar with a distinct outline (or a `+` badge if they have no active moments) at the start of the horizontal scroll tray. When tapped, open the user's active moment playback or creation screen. **Do NOT add a separate "My Moments" button** in headers, navigation tabs, or sidebars.
-
-### 2.2. Moment Reply & Comment Message Interaction (Messenger/WhatsApp-style Chat Integration)
-
-When an authenticated user watches an active Moment, display a bottom interaction bar containing:
-1. **Quick Emoji Reactions:** Allows instant one-tap reactions (`POST /api/v1/reactions/moments/{moment_id}/`).
-2. **Reply Input Field ("Send Message..." or "Reply to [User]"):**
-   - Entering text and sending dispatches `POST /api/v1/moments/{moment_id}/reply/` (or `/comments/`, `/message/`).
-   - **Direct 1-on-1 Chat Thread Linking:** The backend finds or initiates the 1-on-1 direct conversation (`conversation_id`) between the replier and the moment author.
-   - **Inbox List (`GET /api/v1/messaging/conversations/`):** The conversation is bumped to the top of both users' inboxes, updating `last_message_preview = "Replied to moment: <text>"`, `last_message_at`, and unread count badge for the recipient.
-   - **Chat Message History (`GET /api/v1/messaging/conversations/{id}/messages/`):** When opened, the moment reply is rendered directly in the chat message stream with a moment preview quote card (containing thumbnail/media link, caption, and moment ID) alongside the user's text message.
-   - **Real-time & Push Delivery:** The moment owner receives an immediate push notification and real-time WebSocket events broadcast over `chat_conversation_{id}` and `chat_user_{id}` channels.
-   - The backend atomically increments `replies_count` (`comments_count`) on the Moment.
-
----
-
-## 3. Global Error Envelope & Status Codes
+**Create request**
 
 ```json
 {
-  "code": "VALIDATION_ERROR",
-  "message": "Validation failed for domain requirements.",
-  "details": {
-    "field_name": [
-      "Field error message."
+  "media_url": "https://api.example.com/media/session.mp4",
+  "thumbnail_url": null,
+  "file_size_bytes": 250000,
+  "duration_seconds": 12.5,
+  "source_post_id": "00000000-0000-4000-8000-000000000004",
+  "caption": "Morning session",
+  "background_color": "#111827",
+  "privacy": "public",
+  "lifetime_hours": 18
+}
+```
+
+| Input | Accepted value |
+|---|---|
+| `file` | One multipart image (JPG/JPEG, PNG or WebP, up to 10 MB) or video (MP4 or MOV, up to 200 MB). File aliases include `media_file`, `media`, `files`. |
+| `media_url`, `thumbnail_url` | Strings up to 1,000 characters. Supply either a file or a media URL. The thumbnail is optional. |
+| `source_post_id` | Optional accessible post UUID. A source post with supported media can supply the attachment when both file and URL are omitted. |
+| `file_size_bytes`, `duration_seconds` | Optional nonnegative integer bytes (default 0) and number of seconds (nullable). |
+| `caption`, `background_color` | Optional nullable strings. Caption limit 500 characters. Use a hex color such as `#111827`. |
+| `privacy` | Default `public`. Both profiles accept `public`, `followers`, `private`. Gyms also accept `members_only` (alias `gym_members_only`). |
+| `lifetime_hours`, `lifetime` | Hours as an integer or supported hour string, e.g. `18h`. Allowed hours: 6, 12, 18 (default), 24, 48. Both names must agree if supplied. |
+
+The authenticated context supplies the uploader and owning profile. The backend detects `media_type`. Gym management requires the owner or an authorized manager with `stories:manage` or `posts:manage`.
+
+**PATCH request** · All fields are optional. Omission keeps the current value. Send null to clear the caption or color. A lifetime change recalculates expiry from publication.
+
+```json
+{
+  "caption": null,
+  "background_color": null,
+  "privacy": "followers",
+  "lifetime_hours": 24,
+  "is_archived": false
+}
+```
+
+**Moment response** · The same object appears in lists, tray buckets and containers.
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000003",
+  "container_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/",
+  "moment_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003/",
+  "owner_type": "gym",
+  "user_id": "00000000-0000-4000-8000-000000000001",
+  "user_name": "Alex Lee",
+  "user_avatar_url": null,
+  "gym_id": "00000000-0000-4000-8000-000000000002",
+  "gym_name": "North Gym",
+  "gym_avatar_url": null,
+  "source_post_id": "00000000-0000-4000-8000-000000000004",
+  "source_post": {
+    "id": "00000000-0000-4000-8000-000000000004",
+    "owner_type": "gym",
+    "gym_id": "00000000-0000-4000-8000-000000000002",
+    "gym_name": "North Gym",
+    "author_user_id": "00000000-0000-4000-8000-000000000001",
+    "author_name": "Alex Lee",
+    "content_text": "Morning session",
+    "privacy": "public",
+    "is_repost": false,
+    "source_post_id": null,
+    "published_at": "2026-12-02T08:00:00Z"
+  },
+  "media_url": "https://api.example.com/media/session.mp4",
+  "original_url": "https://api.example.com/media/session.mp4",
+  "optimized_url": null,
+  "thumbnail_url": null,
+  "media_type": "video",
+  "processing_status": "completed",
+  "file_size_bytes": 250000,
+  "width": 720,
+  "height": 1280,
+  "duration_seconds": 12.5,
+  "caption": "Morning session",
+  "background_color": "#111827",
+  "lifetime_hours": 18,
+  "lifetime_label": "18 hours",
+  "privacy": "public",
+  "published_at": "2026-12-02T08:00:00Z",
+  "expires_at": "2026-12-03T02:00:00Z",
+  "is_expired": false,
+  "is_archived": false,
+  "views_count": 1,
+  "reactions_count": 1,
+  "replies_count": 1,
+  "comments_count": 1,
+  "has_viewed": true,
+  "has_replied": true,
+  "my_reply": "Great session!",
+  "created_at": "2026-12-02T08:00:00Z",
+  "updated_at": "2026-12-02T08:00:00Z"
+}
+```
+
+Personal Moments have null gym fields. `source_post_id` and `source_post` are null for standalone uploads. Avatars, alternate media URLs, dimensions, duration, caption and color can be absent in the media record and returned as null. `media_type` is `picture` or `video`. Processing states are `pending`, `processing`, `completed`, `failed`. Play/pause and sound are local video controls. `comments_count` mirrors `replies_count`.
+
+**DELETE response**
+
+```json
+{
+  "message": "Story deleted successfully."
+}
+```
+
+**Paginated response** · Pages start at 1. Default size 20, maximum 100. Each endpoint defines its own result item.
+
+```json
+{
+  "count": 0,
+  "total_pages": 1,
+  "current_page": 1,
+  "next": null,
+  "previous": null,
+  "results": []
+}
+```
+
+## Tray, containers and shared links
+
+| GET path | Query | 200 response |
+|---|---|---|
+| `tray/` | Optional `owner_type`, `feed_type` | Array of tray buckets |
+| `containers/{user_id}/` | None | Personal container |
+| `containers/gyms/{gym_id}/` | None | Gym container |
+| `containers/{user_id}/{moment_id}/` | None | One visible active Moment |
+| `containers/gyms/{gym_id}/{moment_id}/` | None | One visible active Moment |
+
+These reads accept anonymous viewers where the audience permits. Copy the returned `moment_url` or `container_url`. Access uses the opening viewer’s identity. Containers exclude expired and archived Moments. A mismatched profile and Moment ID returns 404.
+
+**Tray response** · Each `stories` entry is a full Moment. Own buckets come first, followed by unviewed buckets and then recency. Play each bucket oldest first.
+
+```json
+[
+  {
+    "container_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/",
+    "owner_type": "gym",
+    "owner_id": "00000000-0000-4000-8000-000000000002",
+    "owner_name": "North Gym",
+    "owner_avatar_url": null,
+    "latest_story_at": "2026-12-02T08:00:00Z",
+    "has_unviewed": false,
+    "stories_count": 1,
+    "is_self": true,
+    "stories": [
+      {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "container_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/",
+        "moment_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003/",
+        "owner_type": "gym",
+        "user_id": "00000000-0000-4000-8000-000000000001",
+        "user_name": "Alex Lee",
+        "user_avatar_url": null,
+        "gym_id": "00000000-0000-4000-8000-000000000002",
+        "gym_name": "North Gym",
+        "gym_avatar_url": null,
+        "source_post_id": "00000000-0000-4000-8000-000000000004",
+        "source_post": {
+          "id": "00000000-0000-4000-8000-000000000004",
+          "owner_type": "gym",
+          "gym_id": "00000000-0000-4000-8000-000000000002",
+          "gym_name": "North Gym",
+          "author_user_id": "00000000-0000-4000-8000-000000000001",
+          "author_name": "Alex Lee",
+          "content_text": "Morning session",
+          "privacy": "public",
+          "is_repost": false,
+          "source_post_id": null,
+          "published_at": "2026-12-02T08:00:00Z"
+        },
+        "media_url": "https://api.example.com/media/session.mp4",
+        "original_url": "https://api.example.com/media/session.mp4",
+        "optimized_url": null,
+        "thumbnail_url": null,
+        "media_type": "video",
+        "processing_status": "completed",
+        "file_size_bytes": 250000,
+        "width": 720,
+        "height": 1280,
+        "duration_seconds": 12.5,
+        "caption": "Morning session",
+        "background_color": "#111827",
+        "lifetime_hours": 18,
+        "lifetime_label": "18 hours",
+        "privacy": "public",
+        "published_at": "2026-12-02T08:00:00Z",
+        "expires_at": "2026-12-03T02:00:00Z",
+        "is_expired": false,
+        "is_archived": false,
+        "views_count": 1,
+        "reactions_count": 1,
+        "replies_count": 1,
+        "comments_count": 1,
+        "has_viewed": true,
+        "has_replied": true,
+        "my_reply": "Great session!",
+        "created_at": "2026-12-02T08:00:00Z",
+        "updated_at": "2026-12-02T08:00:00Z"
+      }
     ]
   }
+]
+```
+
+**Container response** · An empty visible collection returns an empty array. Each populated entry in `moments` is a full Moment. Exactly one profile ID is populated.
+
+```json
+{
+  "user_id": null,
+  "gym_id": "00000000-0000-4000-8000-000000000002",
+  "container_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/",
+  "moments": []
 }
 ```
 
-### Status Codes
+## Profile audience
 
-| Status Code | Error Code | Meaning |
-| :--- | :--- | :--- |
-| `400 Bad Request` | `VALIDATION_ERROR` | Empty reply message, invalid field type, unsupported media format, oversized files, expired moment reply, or invalid privacy for `owner_type`. |
-| `401 Unauthorized` | `UNAUTHORIZED` / `UNAUTHORIZED_CONTEXT` | Missing, expired, or invalid Bearer token. |
-| `403 Forbidden` | `PERMISSION_DENIED` | Insufficient gym RBAC permission (`stories:manage` / `posts:manage`), non-owner delete access, blocked user, age restriction, or restricted audience. |
-| `404 Not Found` | `RESOURCE_NOT_FOUND` | Moment or reply does not exist, or moment is expired/deleted for non-owners. |
-| `405 Method Not Allowed` | `METHOD_NOT_ALLOWED` | HTTP method not supported on endpoint. |
+`GET audience/` returns the active profile’s settings. `PUT audience/` replaces them and returns the saved settings. Both require authentication. A gym-context token selects the gym’s followers. Personal settings use the user’s followers. Changes apply to existing Moments.
 
----
+| Required `mode` | Eligible audience |
+|---|---|
+| `everyone` (initial default) | Anyone allowed by the Moment and profile privacy |
+| `followers` | Current followers |
+| `except_followers` | Current followers outside the selection |
+| `only_followers` | Current followers inside the selection |
 
-## 4. Enums & Validation Reference
+`follower_ids` is an optional array of current follower **user UUIDs**, defaulting to empty. Only the two selection modes accept a nonempty array. Per-Moment privacy, blocks and applicable gym restrictions also apply.
 
-### `owner_type`
+**PUT request and 200 GET/PUT response**
 
-| Value | Description |
-| :--- | :--- |
-| `"user"` | Personal / Public User moment |
-| `"gym"` | Gym moment |
-
-### `media_type` (Read-Only, Auto-Detected)
-
-| Value | Supported Extensions | Size Limit (Multipart File) |
-| :--- | :--- | :--- |
-| `"picture"` | `.jpg`, `.jpeg`, `.png`, `.webp` | Max `10 MB` (`10485760` bytes) |
-| `"video"` | `.mp4`, `.mov` | Max `200 MB` (`209715200` bytes) |
-
-### `lifetime_hours` / `lifetime`
-
-| Value | `lifetime_label` | Notes |
-| :--- | :--- | :--- |
-| `6` | `"6 hours"` | Accepts `6`, `"6"`, `"6h"`, `"6 hours"` |
-| `12` | `"12 hours"` | Accepts `12`, `"12"`, `"12h"`, `"12 hours"` |
-| `18` | `"18 hours"` | **Default** when omitted or null |
-| `24` | `"24 hours"` | Accepts `24`, `"24"`, `"24h"`, `"24 hours"` |
-| `48` | `"48 hours"` | Accepts `48`, `"48"`, `"48h"`, `"48 hours"` |
-
-### `privacy`
-
-| Value | Public User (`owner_type: "user"`) | Gym (`owner_type: "gym"`) | Visibility Rule |
-| :--- | :--- | :--- | :--- |
-| `"public"` | Allowed (**Default**) | Allowed (**Default**) | Visible to everyone (respecting private account / gym status / blocks / age restriction) |
-| `"followers"` | Allowed | Allowed | Visible to followers of the user or gym |
-| `"members_only"` | Rejected (`400`) | Allowed (alias: `"gym_members_only"`) | Visible only to gym members and authorized gym staff/owner |
-| `"private"` | Allowed | Allowed | Visible only to the moment owner (or authorized gym staff/owner) |
-
----
-
-## 5. Schema Models
-
-### 5.1. Moment Object (`StorySerializer`)
-
-| Field | Type | Nullable | Description |
-| :--- | :--- | :--- | :--- |
-| `id` | `string (uuid)` | No | Unique moment ID. |
-| `owner_type` | `string (enum)` | No | Uploader type: `"user"` or `"gym"`. |
-| `user_id` | `string (uuid)` | No | Uploader user UUID. |
-| `user_name` | `string` | No | Uploader full name. |
-| `user_avatar_url` | `string (uri)` | Yes | Absolute URL of uploader avatar. |
-| `gym_id` | `string (uuid)` | Yes | Gym UUID when `owner_type="gym"`; `null` otherwise. |
-| `gym_name` | `string` | Yes | Gym name when `owner_type="gym"`; `null` otherwise. |
-| `gym_avatar_url` | `string (uri)` | Yes | Absolute URL of gym logo when `owner_type="gym"`. |
-| `source_post_id` | `string (uuid)` | Yes | Shared post UUID, if shared from a post. |
-| `source_post` | `object` | Yes | Summary object of the shared post. |
-| `media_url` | `string (uri)` | No | Resolved playback media URL. |
-| `original_url` | `string (uri)` | Yes | Original uploaded/provided media URL. |
-| `optimized_url` | `string (uri)` | Yes | Optimized WebP/MP4 media URL once processed. |
-| `thumbnail_url` | `string (uri)` | Yes | Thumbnail / poster URL. |
-| `media_type` | `string (enum)` | No | `"picture"` or `"video"`. |
-| `processing_status` | `string (enum)` | No | `"pending"`, `"processing"`, `"completed"`, or `"failed"`. |
-| `file_size_bytes` | `integer` | No | File size in bytes. |
-| `width` | `integer` | Yes | Width in pixels. |
-| `height` | `integer` | Yes | Height in pixels. |
-| `duration_seconds` | `number` | Yes | Video playback duration in seconds. |
-| `caption` | `string` | Yes | Overlay caption (max 500 chars). |
-| `background_color` | `string` | Yes | Hex color code (e.g. `#111827`). |
-| `lifetime_hours` | `integer` | No | `6`, `12`, `18`, `24`, or `48`. |
-| `lifetime_label` | `string` | No | Human-readable label (`"18 hours"`). |
-| `privacy` | `string (enum)` | No | `"public"`, `"followers"`, `"members_only"`, `"private"`. |
-| `published_at` | `string (datetime)`| No | ISO 8601 publish timestamp. |
-| `expires_at` | `string (datetime)`| No | ISO 8601 expiration timestamp. |
-| `is_expired` | `boolean` | No | Whether current time >= `expires_at`. |
-| `is_archived` | `boolean` | No | Whether the moment is archived. |
-| `views_count` | `integer` | No | Total unique views. |
-| `reactions_count` | `integer` | No | Total reactions received. |
-| `replies_count` | `integer` | No | Total replies/comments received. |
-| `comments_count` | `integer` | No | Alias for `replies_count`. |
-| `has_viewed` | `boolean` | No | `true` if current user has viewed this moment. |
-| `created_at` | `string (datetime)`| No | Record creation timestamp. |
-| `updated_at` | `string (datetime)`| No | Record update timestamp. |
-
-### 5.2. Moment Tray Bucket Object (`StoryTrayBucketSerializer`)
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `owner_type` | `string` | `"user"` or `"gym"`. |
-| `owner_id` | `string (uuid)` | `user_id` or `gym_id`. |
-| `owner_name` | `string` | Display name of user or gym. |
-| `owner_avatar_url` | `string (uri)` | Avatar / logo URL. |
-| `latest_story_at` | `string (datetime)`| Timestamp of newest moment in bucket. |
-| `has_unviewed` | `boolean` | `true` if any moment has not been viewed. |
-| `stories_count` | `integer` | Number of active moments in this bucket. |
-| `is_self` | `boolean` | **`true` for the authenticated requesting user's own bucket** (always ordered at index `0`). |
-| `stories` | `array<Moment>` | Active moments sorted chronologically. |
-
-### 5.3. Moment Reply Object (`StoryReplySerializer`)
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `id` | `string (uuid)` | Unique reply record UUID. |
-| `story_id` | `string (uuid)` | Target moment UUID. |
-| `user_id` | `string (uuid)` | Author user UUID. |
-| `user_name` | `string` | Author display name. |
-| `user_avatar_url` | `string (uri)` | Author avatar URI. |
-| `owner_type` | `string` | `"user"` or `"gym"`. |
-| `gym_id` | `string (uuid)` | Gym UUID if replied on behalf of a gym. |
-| `gym_name` | `string` | Gym name if gym reply. |
-| `gym_avatar_url` | `string (uri)` | Gym avatar if gym reply. |
-| `message` | `string` | Reply/comment text content. |
-| `media_url` | `string (uri)` | Optional attached photo/media URL. |
-| `conversation_id` | `string (uuid)` | Linked direct messaging conversation UUID (if available). |
-| `created_at` | `string (datetime)`| Timestamp when reply was created. |
-| `updated_at` | `string (datetime)`| Timestamp when reply was last updated. |
-
----
-
-## 6. Endpoints Reference
-
-### 6.1. Upload Moment
-- **POST** `/api/v1/moments/`
-- **Auth:** Required
-- **Body:** Multipart or JSON (`file`, `media_url`, `caption`, `lifetime_hours`, `privacy`, `background_color`)
-- **Response:** `201 Created` (`Moment` object)
-
-### 6.2. Get Moment Tray (Grouped by Owner)
-- **GET** `/api/v1/moments/tray/`
-- **Auth:** Optional (Recommended for personalized `is_self` and `has_viewed`)
-- **Ordering:** The authenticated user's own bucket (`is_self: true`) appears at **index `0`**, followed by unviewed moments, then viewed moments ordered by recency.
-- **Response:** `200 OK` (`Array<MomentTrayBucket>`)
-
-### 6.3. Reply / Comment Message on Moment
-- **POST** `/api/v1/moments/{moment_id}/reply/` (Aliases: `/comments/`, `/message/`)
-- **Auth:** Required
-- **Request JSON:**
 ```json
 {
-  "message": "Incredible squat set! What brand belt is that?"
+  "mode": "only_followers",
+  "follower_ids": [
+    "00000000-0000-4000-8000-000000000005"
+  ]
 }
 ```
-*(Also accepts `"comment"`, `"comment_text"`, or `"text"` as aliases for `"message"`).*
-- **Response `201 Created`:**
+
+## Collaboration requests
+
+Use the current profile’s token. `POST collaborations/` invites a profile to an active Moment owned by the sender profile. `moment_id` and `recipient_id` are required UUIDs. Optional `recipient_type` is `user` (default) or `gym`. An invitation grants no additional viewing rights.
+
+**POST request**
+
 ```json
 {
-  "id": "e8d2c140-5a7b-48c9-94b1-8899aabbccdd",
-  "story_id": "9f8c2a1b-3d4e-4f5a-9b1c-7e6d5c4b3a21",
-  "user_id": "22222222-3333-4444-5555-666666666666",
-  "user_name": "Jordan Lee",
-  "user_avatar_url": "https://api.manygym.com/media/users/avatars/jordan.webp",
+  "moment_id": "00000000-0000-4000-8000-000000000003",
+  "recipient_type": "user",
+  "recipient_id": "00000000-0000-4000-8000-000000000005"
+}
+```
+
+**POST response** · 201 for a new invitation, 200 for an existing invitation. The invitation ID is an integer.
+
+```json
+{
+  "id": 42
+}
+```
+
+**GET collaborations/ · 200 response** · Sent and received invitations, newest first. Match profile type and ID to determine direction. The API supports sending and listing invitations.
+
+```json
+[
+  {
+    "id": 42,
+    "moment_id": "00000000-0000-4000-8000-000000000003",
+    "sender_type": "gym",
+    "sender_id": "00000000-0000-4000-8000-000000000002",
+    "recipient_type": "user",
+    "recipient_id": "00000000-0000-4000-8000-000000000005",
+    "created_at": "2026-12-02T08:00:00Z"
+  }
+]
+```
+
+## Views and replies
+
+| Method and path | Access and request | Success response |
+|---|---|---|
+| POST `{moment_id}/view/` | Signed in, no body | 200 view receipt |
+| GET `{moment_id}/viewers/` | Owner or gym manager, optional `page`, `page_size` | 200 page of viewers |
+| POST `{moment_id}/reply/` | Signed in, active visible Moment, reply payload | 201 reply |
+| GET `{moment_id}/replies/` | Signed in, optional `page`, `page_size` | 200 page of replies. Managers see all; other viewers see their own. |
+| DELETE `{moment_id}/replies/{reply_id}/` | Reply author, owner or authorized manager, no body | 200 deletion receipt |
+
+The collection names `reply/`, `replies/`, `comments/`, and `message/` all accept GET and POST. Reply deletion also accepts `comments/{reply_id}/`.
+
+**View receipt** · Repeat views return `newly_viewed: false` and the message `Story already viewed.`
+
+```json
+{
+  "message": "Story view recorded.",
+  "views_count": 1,
+  "newly_viewed": true
+}
+```
+
+**Viewer item**
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000006",
+  "viewer_user_id": "00000000-0000-4000-8000-000000000005",
+  "viewer_name": "Sam Park",
+  "viewer_avatar_url": null,
+  "viewed_at": "2026-12-02T08:00:00Z"
+}
+```
+
+**Reply request** · One nonblank message per signed-in user per Moment, up to 1,000 characters. Accepted text keys in priority order are `message`, `comment`, `comment_text`, `text`. Optional `media_url` accepts up to 1,000 characters.
+
+```json
+{
+  "message": "Great session!",
+  "media_url": null
+}
+```
+
+**Reply response and list item**
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000006",
+  "story_id": "00000000-0000-4000-8000-000000000003",
+  "user_id": "00000000-0000-4000-8000-000000000005",
+  "user_name": "Sam Park",
+  "user_avatar_url": null,
   "owner_type": "user",
   "gym_id": null,
   "gym_name": null,
   "gym_avatar_url": null,
-  "message": "Incredible squat set! What brand belt is that?",
-  "media_url": null,
-  "conversation_id": "77777777-8888-9999-aaaa-bbbbccccdddd",
-  "created_at": "2026-11-24T14:10:00Z",
-  "updated_at": "2026-11-24T14:10:00Z"
+  "message": "Great session!",
+  "media_url": "",
+  "conversation_id": "00000000-0000-4000-8000-000000000007",
+  "created_at": "2026-12-02T08:00:00Z",
+  "updated_at": "2026-12-02T08:00:00Z"
 }
 ```
 
-> [!TIP]
-> **Messaging / Chat Appearance (Messenger & WhatsApp Style):**
-> When this endpoint succeeds:
-> 1. The returned `conversation_id` is updated in the chat inbox (`GET /api/v1/messaging/conversations/`) with `last_message_preview = "Replied to moment: <message>"`.
-> 2. Inside the chat history (`GET /api/v1/messaging/conversations/{conversation_id}/messages/`), a message entry is created with `nonce: "moment_reply"` whose encrypted payload contains:
-> ```json
-> {
->   "type": "moment_reply",
->   "moment_id": "9f8c2a1b-3d4e-4f5a-9b1c-7e6d5c4b3a21",
->   "moment_media_url": "https://api.manygym.com/media/...",
->   "moment_thumbnail_url": "https://api.manygym.com/media/...",
->   "moment_caption": "Heavy leg day 💪",
->   "text": "Incredible squat set! What brand belt is that?"
-> }
-> ```
-> Frontend chat clients can render this as a quoted Moment card with playback thumbnail above the reply message.
+After success, replace the input with the returned `message`. On reopen, use the Moment’s `has_replied` and `my_reply`. Deleting a reply clears the text while keeping the one-reply limit. A duplicate submission returns 400. `conversation_id` can be null.
 
-### 6.4. List Moment Replies
-- **GET** `/api/v1/moments/{moment_id}/replies/` (Alias: `/comments/`)
-- **Auth:** Required
-- **Access Rule:** Moment owners see all replies. Non-owners see their own replies sent to this moment.
-- **Response:** `200 OK` (Standard Paginated List of `MomentReply` objects)
+**Reply deletion receipt**
 
-### 6.5. Delete Moment Reply
-- **DELETE** `/api/v1/moments/{moment_id}/replies/{reply_id}/` (Alias: `/comments/{reply_id}/`)
-- **Auth:** Required (Reply author, Moment owner, or gym staff manager)
-- **Response `200 OK`:**
 ```json
 {
   "message": "Reply deleted successfully."
 }
 ```
 
-### 6.6. React to Moment
-- **POST** `/api/v1/reactions/moments/{moment_id}/`
-- **Auth:** Required
-- **Request JSON:**
+## Reactions
+
+| Method and path | Input | Success response |
+|---|---|---|
+| GET `/api/v1/reactions/items/` | Public | 200 catalog with `count` and `results` |
+| GET `{moment_id}/reactions/` | Optional `page`, `page_size`, `reaction_item_id`, `reaction_code` (alias `code`) | 200 standard page of reaction details plus `summary` |
+| GET `{moment_id}/reactions/summary/` | Public read subject to Moment access | 200 summary |
+| POST `{moment_id}/reactions/` | Signed in, reaction payload | 201 created, 200 updated or toggled off |
+| DELETE `{moment_id}/reactions/` | Signed in, optional actor fields `owner_type`, `gym_id` | 200 removal result |
+
+The reaction routes also resolve under `/api/v1/reactions/moments/{moment_id}/` and its `summary/` suffix.
+
+**POST request** · Send `reaction_code` or `reaction_item_id` from the catalog. Optional actor fields are `owner_type` and `gym_id`. Gym identity can come from a gym token. The target comes from the URL. The shared reaction input also recognizes `post_id`, `story_id`, `moment_id`, and `comment_id`; omit these on this route.
+
 ```json
 {
-  "reaction_code": "fire"
+  "reaction_code": "fire",
+  "owner_type": "user"
 }
 ```
-- **Response:** `200 OK` / `201 Created`
 
-### 6.7. Moment Reaction Summary
-- **GET** `/api/v1/reactions/moments/{moment_id}/summary/`
-- **Auth:** Optional
-- **Response `200 OK`:** Reaction count, emoji breakdown, and viewer reaction state.
+**Catalog response**
 
-### 6.8. Record Moment View
-- **POST** `/api/v1/moments/{moment_id}/view/`
-- **Auth:** Required
-- **Response `200 OK`:** `{"message": "Story view recorded.", "views_count": 12, "newly_viewed": true}`
+```json
+{
+  "count": 1,
+  "results": [
+    {
+      "id": "00000000-0000-4000-8000-000000000008",
+      "code": "fire",
+      "emoji": "🔥",
+      "label": "Fire",
+      "order": 1,
+      "is_active": true
+    }
+  ]
+}
+```
 
-### 6.9. List Moment Viewers
-- **GET** `/api/v1/moments/{moment_id}/viewers/`
-- **Auth:** Required (Moment owner or authorized gym manager only)
-- **Response `200 OK`:** Paginated viewer users.
+**POST response** · The nested `reaction` is also the reaction-list item. The nested `summary` is the complete summary endpoint response. `top_reactions` contains up to three entries. `viewer_reaction` is nullable. Repeating the same reaction returns `status: "removed"` and `reaction: null`.
 
-## Personal and Gym Moment containers, audience and sharing
+```json
+{
+  "status": "created",
+  "reaction": {
+    "id": "00000000-0000-4000-8000-000000000006",
+    "user_id": "00000000-0000-4000-8000-000000000005",
+    "user_name": "Sam Park",
+    "user_avatar_url": null,
+    "owner_type": "user",
+    "gym_id": null,
+    "gym_name": null,
+    "gym_avatar_url": null,
+    "reaction_item": {
+      "id": "00000000-0000-4000-8000-000000000008",
+      "code": "fire",
+      "emoji": "🔥",
+      "label": "Fire",
+      "order": 1,
+      "is_active": true
+    },
+    "post_id": null,
+    "story_id": "00000000-0000-4000-8000-000000000003",
+    "comment_id": null,
+    "created_at": "2026-12-02T08:00:00Z",
+    "updated_at": "2026-12-02T08:00:00Z"
+  },
+  "target": {
+    "id": "00000000-0000-4000-8000-000000000003",
+    "type": "story",
+    "reactions_count": 1
+  },
+  "summary": {
+    "total_reactions": 1,
+    "reaction_counts": [
+      {
+        "reaction_item_id": "00000000-0000-4000-8000-000000000008",
+        "code": "fire",
+        "emoji": "🔥",
+        "label": "Fire",
+        "count": 1
+      }
+    ],
+    "top_reactions": [
+      {
+        "code": "fire",
+        "emoji": "🔥",
+        "count": 1
+      }
+    ],
+    "viewer_reaction": {
+      "id": "00000000-0000-4000-8000-000000000006",
+      "reaction_item_id": "00000000-0000-4000-8000-000000000008",
+      "code": "fire",
+      "emoji": "🔥",
+      "label": "Fire",
+      "owner_type": "user",
+      "gym_id": null,
+      "created_at": "2026-12-02T08:00:00Z"
+    }
+  }
+}
+```
 
-Each Moment includes an absolute `container_url` and `moment_url`. Opening
-`GET /api/v1/moments/containers/{user_id}/` returns `moments` in playback order,
-oldest first. Gym profiles use `GET /api/v1/moments/containers/gyms/{gym_id}/`. Opening `{container_url}{moment_id}/` resolves one Moment. Both
-endpoints return active Moments visible to the current viewer. The owner's
-existing `my/` endpoint supports archive and expiry filters.
+**DELETE response** · Status is `removed` or `not_found`.
 
-Use `GET` or `PUT /api/v1/moments/audience/` for the active profile’s audience. A gym-context token selects the gym. Its owner or staff with Moment management permission can manage its settings.
-Send `mode` as `everyone`, `followers`, `except_followers` or `only_followers`.
-For the last two modes, send `follower_ids` as an array of current follower
-UUIDs. PUT replaces the selection. Changes apply to existing Moments from that profile. Personal audiences use user follows and gym audiences use gym follows. Individual Moment privacy, private profiles and blocks still apply.
+```json
+{
+  "status": "removed",
+  "target": {
+    "id": "00000000-0000-4000-8000-000000000003",
+    "type": "story",
+    "reactions_count": 0
+  },
+  "summary": {
+    "total_reactions": 0,
+    "reaction_counts": [],
+    "top_reactions": [],
+    "viewer_reaction": null
+  }
+}
+```
 
-A viewer can send one reply per Moment across the reply, comments and message
-aliases. Read `has_replied` and `my_reply` when opening the Moment. After a reply
-is deleted, the text becomes null and the one-reply limit still applies.
+## Share a Moment in chat
 
-Plaintext chat message responses include `moment_preview` for visible local
-Moment links. For encrypted messages, resolve the Moment link after local
-decryption with the reader's credentials. Refresh the preview on reopen to
-respect expiry and audience changes.
+`POST /api/v1/messaging/conversations/{conversation_id}/messages/` returns 201 with the sent message. GET on the same path returns a 200 array of message objects. Both require participant authentication. History accepts `limit` (default 50, maximum 100), `before`, `after` (message UUID or timestamp), `order` (asc/desc), and `gym_id`.
 
-Use `POST /api/v1/moments/collaborations/` with `moment_id` and `recipient_id`
-to invite a user to an active Moment from the current profile. To invite a gym, also send `recipient_type: "gym"` with the gym UUID as `recipient_id`. Repeating the invitation returns
-its existing ID. GET on the same endpoint lists sent and received invitations
-for the current profile with `sender_type`, `sender_id`, `recipient_type`, `recipient_id`, `moment_id`, and `created_at`. Viewing a linked
-Moment uses the recipient's current audience permissions.
+**Plaintext chat request** · Use `message` or its alias `plaintext` where the conversation permits plaintext.
+
+```json
+{
+  "message": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003/",
+  "sender_type": "user"
+}
+```
+
+For personal E2EE chats, encrypt the link on the client. Send `ciphertext` and `nonce`. Other messaging inputs are `ephemeral_public_key`, `recipient_key_fingerprint`, `sender_device_id`, `encrypted_keys`, `sender_type`, `sender_gym_id`, `search_tokens`, and `shared_search_tokens`. The last two are optional arrays of up to 200 blinded tokens each. Encryption and device-key formats are defined in the [Messaging integration guide](Messaging%20%26%20E2EE%20API%20%26%20Frontend%20Integration%20Documentation.md).
+
+**Message response** · A visible same-host Moment link in a plaintext message can produce `moment_preview`. The server returns null for encrypted messages and unavailable previews. After local decryption, fetch the link with the reader’s credentials to render the current preview.
+
+Gym-sent messages additionally include `sender_gym_id` and `sender_gym_name` when available.
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000006",
+  "conversation_id": "00000000-0000-4000-8000-000000000007",
+  "sender_type": "user",
+  "sender_user_id": "00000000-0000-4000-8000-000000000005",
+  "sender_user_full_name": "Sam Park",
+  "sender_device_id": "",
+  "is_encrypted": false,
+  "message": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003/",
+  "moment_preview": {
+    "id": "00000000-0000-4000-8000-000000000003",
+    "moment_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/00000000-0000-4000-8000-000000000003/",
+    "container_url": "https://api.example.com/api/v1/moments/containers/gyms/00000000-0000-4000-8000-000000000002/",
+    "media_type": "video",
+    "media_url": "https://api.example.com/media/session.mp4",
+    "thumbnail_url": null,
+    "caption": "Morning session",
+    "expires_at": "2026-12-03T02:00:00Z"
+  },
+  "ciphertext": "",
+  "nonce": "",
+  "ephemeral_public_key": "",
+  "recipient_key_fingerprint": "",
+  "encrypted_keys": {},
+  "delivery_status": "sent",
+  "sent_at": "2026-12-02T08:00:00Z",
+  "delivered_at": null,
+  "read_at": null,
+  "sender_gym_id": null
+}
+```
+
+**Moment reply in chat** · For a linked reply with `nonce` equal to `moment_reply`, the `ciphertext` field contains this base64-encoded JSON object.
+
+```json
+{
+  "type": "moment_reply",
+  "story_id": "00000000-0000-4000-8000-000000000003",
+  "moment_id": "00000000-0000-4000-8000-000000000003",
+  "media_url": "https://api.example.com/media/session.mp4",
+  "thumbnail_url": "https://api.example.com/media/session.mp4",
+  "caption": "Morning session",
+  "message": "Great session!"
+}
+```
+
+## Errors
+
+400 covers invalid fields, invalid follower selections, expired or duplicate replies. 401 requires authentication. 403 indicates insufficient permissions or restricted access. 404 covers missing resources and Moments unavailable through a container link. Handle privacy and expiry errors when opening a shared link or refreshing its preview.
+
+**Error response**
+
+```json
+{
+  "code": "VALIDATION_ERROR",
+  "message": "You already replied to this moment.",
+  "details": {}
+}
+```
