@@ -235,6 +235,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.members.tasks.reconcile_expired_subscriptions_task",
         "schedule": crontab(hour=0, minute=0),
     },
+    "notify_membership_expiry_daily": {
+        "task": "apps.members.tasks.notify_membership_expiry_task",
+        "schedule": crontab(hour=0, minute=5),
+    },
     "send_subscription_expiry_reminder_daily": {
         "task": "apps.members.tasks.send_subscription_expiry_reminder_task",
         "schedule": crontab(hour=8, minute=0),

@@ -74,3 +74,35 @@ def send_subscription_expiry_reminder_task() -> int:
     count = send_subscription_expiry_reminders()
     logger.info(f"[Cron] send_subscription_expiry_reminder_task completed: {count} notifications sent.")
     return count
+
+
+@shared_task
+def notify_membership_expiry_task():
+    from datetime import timedelta
+    from django.db.models import Q
+    from django.utils import timezone
+    from apps.members.models import MemberSubscription
+    from apps.notifications.services import send_notification
+    from common.enums import MembershipStatusEnum
+
+    today = timezone.localdate()
+    subscriptions = MemberSubscription.objects.filter(
+        Q(end_date=today + timedelta(days=3), membership_status=MembershipStatusEnum.ACTIVE)
+        | Q(end_date=today - timedelta(days=1), membership_status__in=[
+            MembershipStatusEnum.ACTIVE, MembershipStatusEnum.EXPIRED,
+        ])
+    ).select_related("member__user", "member__gym__owner_user")
+    for subscription in subscriptions.iterator(chunk_size=500):
+        member = subscription.member
+        gym = member.gym
+        upcoming = subscription.end_date > today
+        kind = "membership_expiring" if upcoming else "membership_expired"
+        title = "Membership expires in 3 days" if upcoming else "Membership expired"
+        for recipient in {member.user, gym.owner_user} - {None}:
+            send_notification(
+                recipient, kind, title,
+                f"{member.full_name} · {gym.name} · End date {subscription.end_date}",
+                gym=gym, target_type="subscription", target_id=str(subscription.pk),
+                event_key=f"{kind}:{subscription.pk}:{subscription.end_date}",
+                data={"member_id": str(member.pk), "end_date": subscription.end_date.isoformat()},
+            )

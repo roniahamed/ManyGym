@@ -41,6 +41,9 @@ class Story(OptimizedMediaMixin, models.Model):
         related_name="stories",
         help_text="Gym entity when owner_type='gym'; null for public user stories.",
     )
+    source_story = models.ForeignKey(
+        "self", on_delete=models.CASCADE, null=True, blank=True, related_name="shares",
+    )
     source_post = models.ForeignKey(
         "posts.GymPost",
         on_delete=models.SET_NULL,

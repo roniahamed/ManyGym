@@ -16,6 +16,7 @@ from apps.access_control.services import seed_default_permissions_and_roles
 from apps.authentication.services import issue_context_token
 from apps.gyms.models import Gym, GymBlockedUser, GymFollow, GymSetting
 from apps.members.models import Member
+from apps.notifications.models import Notification
 from apps.posts.comment_selectors import _fetch_bounded_replies_for_parents
 from apps.posts.models import GymPost, PostComment
 from apps.posts.services import create_comment, create_post
@@ -333,6 +334,21 @@ class TestPostCommentsMediaAndGymContext:
 
 @pytest.mark.django_db
 class TestNestedCommentsRepliesAndPagination:
+    def test_reply_notifies_post_owner_and_parent_author(self, comment_env):
+        alice, bob, carol = (comment_env[name] for name in ("alice", "bob", "carol"))
+        post = comment_env["alice_public_post"]
+        parent = _auth_client(bob).post(
+            f"/api/v1/posts/{post.id}/comments/", {"comment_text": "Question"}, format="json"
+        )
+        reply = _auth_client(carol).post(
+            f"/api/v1/comments/{parent.data['id']}/replies/", {"comment_text": "Answer"}, format="json"
+        )
+        assert reply.status_code == status.HTTP_201_CREATED
+        events = Notification.objects.filter(target_id=reply.data["id"])
+        assert set(events.values_list("recipient_id", "notification_type")) == {
+            (alice.id, "comment"), (bob.id, "comment_reply"),
+        }
+
     def test_nested_replies_tree_depth_and_pagination(self, comment_env):
         alice = comment_env["alice"]
         bob = comment_env["bob"]

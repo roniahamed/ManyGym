@@ -125,6 +125,10 @@ class TestEnquiryCRUDLifecycle:
 
         # Verify persisted in database
         enquiry = Enquiry.objects.get(id=data["id"])
+        from apps.notifications.models import Notification
+        assert Notification.objects.filter(
+            recipient=gym_instance.owner_user, target_id=str(enquiry.pk), notification_type="new_enquiry",
+        ).count() == 1
         assert enquiry.first_name == "Sarah"
         assert enquiry.email == "sarah.connor@example.com"
         assert enquiry.gym_id == gym_instance.id

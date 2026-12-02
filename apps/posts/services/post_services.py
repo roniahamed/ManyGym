@@ -266,6 +266,15 @@ def create_post(
 
     if source_post is not None:
         GymPost.objects.filter(id=source_post.id).update(reposts_count=F("reposts_count") + 1)
+        from apps.notifications.services import send_notification
+
+        recipient = (source_post.gym.owner_user if source_post.gym_id else None) or source_post.author_user
+        if recipient and recipient != author_user:
+            send_notification(
+                recipient, "post_shared", "Post shared", "Your post was shared on a profile.",
+                actor=author_user, actor_gym=post.gym, target_type="post", target_id=str(post.id),
+                event_key=f"post_shared:{post.id}", data={"source_post_id": str(source_post.id)},
+            )
 
     order_index = 0
 

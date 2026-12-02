@@ -16,6 +16,7 @@ from apps.access_control.services import seed_default_permissions_and_roles
 from apps.authentication.services import issue_context_token
 from apps.gyms.models import Gym, GymBlockedUser, GymFollow, GymSetting
 from apps.members.models import Member
+from apps.notifications.models import Notification
 from apps.posts.models import GymPost
 from apps.posts.services import create_post
 from apps.stories.models import Story
@@ -325,6 +326,8 @@ class TestRepostToProfileAndStory:
 
         alice_post.refresh_from_db()
         assert alice_post.reposts_count == 2
+        shares = Notification.objects.filter(recipient=alice, notification_type="post_shared")
+        assert list(shares.values_list("actor_id", flat=True)) == [bob.id]
 
         # 3. GET /api/v1/posts/<id>/reposts/ returns visible reposts only
         res_list_carol = carol_client.get(f"/api/v1/posts/{alice_post.id}/reposts/")

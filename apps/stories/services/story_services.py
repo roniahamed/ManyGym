@@ -231,6 +231,7 @@ def create_story(
     privacy: Optional[str] = None,
     caption: Optional[str] = None,
     background_color: Optional[str] = None,
+    source_story_id=None,
 ) -> Story:
     """
     Atomically creates a Story uploaded by either a Public User or a Gym.
@@ -265,7 +266,35 @@ def create_story(
     now = timezone.now()
     expires_at = now + timedelta(hours=resolved_lifetime)
 
-    if has_file:
+    if source_story_id is not None:
+        from apps.notifications.services import send_notification
+        from apps.stories.selectors.story_selectors import list_active_stories
+
+        if has_file or has_url or source_post:
+            raise DomainValidationError("A shared Moment must use the original story media.")
+        visible = list_active_stories(requesting_user=user)
+        public = list_active_stories().filter(privacy=StoryPrivacyEnum.PUBLIC)
+        source = visible.filter(pk=source_story_id, pk__in=public.values("pk")).first()
+        if not source:
+            raise ResourceNotFoundError("Public Moment unavailable.")
+        story = Story.objects.create(
+            owner_type=owner_type, user=user, gym=gym if owner_type == StoryOwnerTypeEnum.GYM else None,
+            source_story_id=source.source_story_id or source.pk,
+            media_url=source.resolved_media_url, media_type=source.media_type,
+            thumbnail_url=source.resolved_thumbnail_url, duration_seconds=source.duration_seconds,
+            file_size_bytes=source.file_size_bytes, caption=clean_caption,
+            background_color=clean_bg, privacy=resolved_privacy, published_at=now,
+            lifetime_hours=source.lifetime_hours, expires_at=source.expires_at,
+            processing_status=ProcessingStatus.COMPLETED,
+        )
+        recipient = (source.gym.owner_user if source.gym_id else None) or source.user
+        if recipient != user:
+            send_notification(
+                recipient, "story_shared", "Moment shared", "Your story was shared to Moments.",
+                actor=user, actor_gym=story.gym, target_type="story", target_id=str(story.pk),
+                event_key=f"story_shared:{story.pk}", data={"source_story_id": str(source.pk)},
+            )
+    elif has_file:
         detected_type = validate_media_file(media_file)
         if media_type and media_type != detected_type:
             raise DomainValidationError(
@@ -426,6 +455,8 @@ def update_story(
         update_fields.append("privacy")
 
     if lifetime_hours is not None:
+        if story.source_story_id:
+            raise DomainValidationError("A shared Moment inherits its source lifetime.")
         new_hours = normalize_lifetime_hours(lifetime_hours)
         story.lifetime_hours = new_hours
         story.expires_at = story.published_at + timedelta(hours=new_hours)
@@ -438,6 +469,8 @@ def update_story(
         update_fields.append("is_archived")
 
     story.save(update_fields=update_fields)
+    if lifetime_hours is not None:
+        story.shares.update(expires_at=story.expires_at, lifetime_hours=story.lifetime_hours)
 
     if story.owner_type == StoryOwnerTypeEnum.GYM and story.gym is not None:
         try:
@@ -482,7 +515,7 @@ def delete_story(story: Story, actor_user: Optional[User] = None) -> None:
 
     # Only delete files stored under stories/ so source_post assets remain intact
     for url_field in {story.original_url, story.optimized_url, story.thumbnail_url, story.media_url}:
-        if url_field and "/stories/" in url_field:
+        if not story.source_story_id and url_field and "/stories/" in url_field:
             p = MediaOptimizerService.get_absolute_path(url_field)
             if p and p.exists() and p.is_file():
                 try:

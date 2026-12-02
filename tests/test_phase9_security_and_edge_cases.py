@@ -118,6 +118,26 @@ def phase9_setup(db):
 
 @pytest.mark.django_db
 class TestSubscriptionReconciliation:
+    @pytest.mark.parametrize("offset,kind", [(3, "membership_expiring"), (-1, "membership_expired")])
+    def test_expiry_notifies_owner_and_member_once(self, phase9_setup, offset, kind):
+        from apps.members.tasks import notify_membership_expiry_task
+        from apps.notifications.models import Notification
+
+        gym = phase9_setup["gym"]
+        user = phase9_setup["staff_user"]
+        member = create_member(gym=gym, first_name="Gym", last_name="Member", email=user.email)
+        member.user = user
+        member.save(update_fields=["user"])
+        today = timezone.localdate()
+        sub = create_member_subscription(member=member, plan=phase9_setup["plan"], start_date=today - timedelta(days=10))
+        sub.end_date = today + timedelta(days=offset)
+        sub.save(update_fields=["end_date"])
+        notify_membership_expiry_task()
+        notify_membership_expiry_task()
+        events = Notification.objects.filter(notification_type=kind, target_id=str(sub.pk))
+        assert sorted(events.values_list("recipient_id", flat=True)) == sorted([user.pk, gym.owner_user_id])
+
+
     def test_reconcile_expired_subscriptions_transitions_active_past_end_date(self, phase9_setup):
         gym = phase9_setup["gym"]
         plan = phase9_setup["plan"]

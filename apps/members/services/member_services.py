@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 from typing import List, Optional, Any
 from django.db import transaction
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 from django.core.exceptions import ValidationError
 
@@ -26,6 +27,19 @@ from common.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _notify_member_invitation(member, gym):
+    from apps.notifications.services import send_notification
+
+    recipient = User.objects.filter(email__iexact=member.email).first()
+    if recipient:
+        send_notification(
+            recipient, "member_invitation", "Gym membership invitation",
+            f"{gym.name} invited you to become a member.", actor_gym=gym, gym=gym,
+            target_type="member", target_id=str(member.id),
+            event_key=f"member_invitation:{member.id}:{member.invitation_sent_at.isoformat()}",
+        )
 
 
 def process_member_profile_photo(
@@ -163,6 +177,7 @@ def create_member(
         )
 
     # 5. Dispatch async invitation email
+    _notify_member_invitation(member, gym)
     send_member_invitation_email.delay(
         member_id=str(member.id),
         email=member.email,
@@ -196,7 +211,9 @@ def resend_member_invitation(member_id: uuid.UUID, gym: Gym) -> Member:
     Optimized with column projection.
     """
     try:
-        member = Member.objects.only(
+        member = Member.objects.annotate(
+            has_invitee_account=Exists(User.objects.filter(email__iexact=OuterRef("email")))
+        ).only(
             "id", "gym_id", "joining_status", "email", "first_name", "invitation_token", "invitation_sent_at"
         ).get(id=member_id, gym=gym)
     except Member.DoesNotExist:
@@ -210,6 +227,8 @@ def resend_member_invitation(member_id: uuid.UUID, gym: Gym) -> Member:
     member.invitation_sent_at = timezone.now()
     member.save(update_fields=["invitation_token", "invitation_sent_at", "updated_at"])
 
+    if member.has_invitee_account:
+        _notify_member_invitation(member, gym)
     send_member_invitation_email.delay(
         member_id=str(member.id),
         email=member.email,

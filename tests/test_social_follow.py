@@ -8,6 +8,7 @@ from apps.users.services import update_user_profile
 from apps.gyms.models import Gym, GymFollow, GymBlockedUser
 from apps.gyms.services import create_gym, block_user_for_gym
 from apps.members.models import Member
+from apps.notifications.models import Notification
 from apps.members.services import create_member, accept_member_invitation
 from apps.messaging.permissions import can_user_message_gym
 from apps.authentication.services import issue_context_token
@@ -101,6 +102,7 @@ class TestUserFollowFlow:
         data = response.json()
         assert data["is_following"] is True
         assert UserFollow.objects.filter(follower=user_alice, followed_user=user_bob).count() == 1
+        assert Notification.objects.filter(recipient=user_bob, actor=user_alice, notification_type="follow").count() == 1
 
     def test_cannot_follow_self(self, client_alice, user_alice):
         response = client_alice.post(f"/api/v1/users/{user_alice.id}/follow/")
@@ -239,6 +241,10 @@ class TestGymMemberAutoFollow:
             email="bob@example.com",
         )
         assert member.joining_status == MemberJoiningStatus.SENT_INVITATION
+        assert Notification.objects.filter(
+            recipient=user_bob, actor_gym=gym_instance,
+            target_id=str(member.id), notification_type="member_invitation",
+        ).exists()
         assert not GymFollow.objects.filter(user=user_bob, gym=gym_instance).exists()
 
         # 2. Bob accepts the invitation

@@ -110,7 +110,28 @@ def _build_base_stories_queryset(requesting_user: Optional[User] = None) -> Quer
         )
     else:
         qs = qs.annotate(has_viewed=Value(False, output_field=BooleanField()))
-    return qs
+    sources = Story.objects.filter(
+        source_story__isnull=True, privacy=StoryPrivacyEnum.PUBLIC,
+        expires_at__gt=timezone.now(), is_archived=False,
+    ).exclude(user__settings__is_deleted=True).exclude(user__settings__is_deactivated=True)
+    public_user = Q(owner_type=StoryOwnerTypeEnum.USER) & ~Q(user__profile__is_private=True)
+    public_gym = (
+        Q(owner_type=StoryOwnerTypeEnum.GYM)
+        & ~Q(gym__settings__is_deleted=True) & ~Q(gym__settings__is_deactivated=True)
+        & ~Q(gym__settings__is_published=False)
+        & ~Q(gym__settings__posts_age_restriction__in=get_excluded_age_policy_codes(None))
+    )
+    sources = sources.filter(
+        (public_user & moment_audience_filter(None))
+        | (public_gym & moment_audience_filter(None, gym=True))
+    )
+    if requesting_user and requesting_user.is_authenticated:
+        sources = sources.exclude(
+            user_id__in=UserBlockedUser.objects.filter(blocker=requesting_user).values("blocked_user_id")
+        ).exclude(
+            user_id__in=UserBlockedUser.objects.filter(blocked_user=requesting_user).values("blocker_id")
+        ).exclude(gym_id__in=GymBlockedUser.objects.filter(user=requesting_user).values("gym_id"))
+    return qs.filter(Q(source_story__isnull=True) | Q(source_story_id__in=sources.values("pk")))
 
 
 def _apply_optional_story_filters(

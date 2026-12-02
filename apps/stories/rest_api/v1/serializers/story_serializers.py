@@ -73,6 +73,7 @@ class StoryFilterSerializer(serializers.Serializer):
 
 
 class StoryCreateSerializer(serializers.Serializer):
+    source_story_id = StrictUUIDField(required=False, allow_null=True)
     source_post_id = StrictUUIDField(
         required=False,
         allow_null=True,
@@ -251,6 +252,7 @@ class StorySerializer(serializers.ModelSerializer):
             "gym_name",
             "gym_avatar_url",
             "source_post_id",
+            "source_story_id",
             "source_post",
             "media_url",
             "original_url",

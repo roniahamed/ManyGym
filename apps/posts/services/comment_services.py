@@ -626,48 +626,42 @@ def _dispatch_comment_notification(
         from apps.notifications.services import send_notification
         from common.enums import NotificationTypeEnum
 
-        recipient = None
-        if source_comment is not None:
-            recipient = source_comment.user
-            notif_type = NotificationTypeEnum.COMMENT_REPLY
-            action_label = "replied to your comment"
-        else:
-            if source_post.owner_type == PostOwnerTypeEnum.GYM and source_post.gym:
-                recipient = getattr(source_post.gym, "owner_user", None) or source_post.author_user
-            else:
-                recipient = source_post.author_user
-            notif_type = NotificationTypeEnum.COMMENT
-            action_label = "commented on your post"
-
-        if not recipient or recipient.id == actor_user.id:
-            return
+        post_owner = (source_post.gym.owner_user if source_post.gym_id else None) or source_post.author_user
+        recipients = {}
+        if post_owner:
+            recipients[post_owner] = (NotificationTypeEnum.COMMENT, "commented on your post")
+        if source_comment and source_comment.user:
+            recipients[source_comment.user] = (NotificationTypeEnum.COMMENT_REPLY, "replied to your comment")
 
         actor_display = f"{actor_user.first_name} {actor_user.last_name}".strip() or actor_user.email
         if gym and owner_type == PostOwnerTypeEnum.GYM:
             actor_display = gym.name
 
         preview = (comment.comment_text or "an attachment")[:80]
-        title = f"{actor_display} {action_label}"
-        body = f"{actor_display}: {preview}"
+        for recipient, (notif_type, action_label) in recipients.items():
+            if recipient.id == actor_user.id:
+                continue
+            title = f"{actor_display} {action_label}"
+            body = f"{actor_display}: {preview}"
 
-        send_notification(
-            recipient=recipient,
-            actor=actor_user,
-            actor_gym=gym if owner_type == PostOwnerTypeEnum.GYM else None,
-            notification_type=notif_type,
-            title=title,
-            body=body,
-            target_type="comment",
-            event_key=f"{notif_type}:{comment.id}",
-            occurred_at=comment.created_at,
-            target_id=str(comment.id),
-            action_url=f"/api/v1/comments/{comment.id}/",
-            data={
-                "post_id": str(source_post.id),
-                "comment_id": str(comment.id),
-                "parent_comment_id": str(source_comment.id) if source_comment else None,
-            },
-        )
+            send_notification(
+                recipient=recipient,
+                actor=actor_user,
+                actor_gym=gym if owner_type == PostOwnerTypeEnum.GYM else None,
+                notification_type=notif_type,
+                title=title,
+                body=body,
+                target_type="comment",
+                event_key=f"{notif_type}:{comment.id}",
+                occurred_at=comment.created_at,
+                target_id=str(comment.id),
+                action_url=f"/api/v1/comments/{comment.id}/",
+                data={
+                    "post_id": str(source_post.id),
+                    "comment_id": str(comment.id),
+                    "parent_comment_id": str(source_comment.id) if source_comment else None,
+                },
+            )
     except Exception as exc:
         logger.warning(f"Failed to dispatch comment notification: {exc}")
 

@@ -62,6 +62,16 @@ def is_friend_or_friend_of_friends(target_user: User, potential_follower: User) 
     ).exists()
 
 
+def _notify_new_follower(follow):
+    from apps.notifications.services import send_notification
+
+    send_notification(
+        follow.followed_user, "follow", "New follower", "You have a new follower.",
+        actor=follow.follower, target_type="user", target_id=str(follow.follower_id),
+        event_key=f"follow:{follow.pk}",
+    )
+
+
 @transaction.atomic
 def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserFollowRequest], bool]:
     """
@@ -145,6 +155,8 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
         follower=follower,
         followed_user=target_user,
     )
+    if created:
+        _notify_new_follower(follow_instance)
     # Clean up any lingering request
     UserFollowRequest.objects.filter(
         requester=follower,
@@ -222,10 +234,13 @@ def accept_follow_request(target_user: User, identifier) -> Tuple[UserFollow, Us
     if not req:
         raise ResourceNotFoundError("Pending follow request not found.")
 
-    follow_instance, _ = UserFollow.objects.get_or_create(
+    follow_instance, created = UserFollow.objects.get_or_create(
         follower=req.requester,
         followed_user=target_user,
     )
+
+    if created:
+        _notify_new_follower(follow_instance)
 
     req.status = FollowRequestStatus.ACCEPTED
     req.save(update_fields=["status", "updated_at"])

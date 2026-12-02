@@ -124,6 +124,7 @@ class StoryListCreateView(APIView):
             user=request.user,
             owner_type=owner_type,
             gym=gym,
+            source_story_id=data.get("source_story_id"),
             source_post_id=data.get("source_post_id"),
             media_file=media_file,
             media_url=data.get("media_url"),

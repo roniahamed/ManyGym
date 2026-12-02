@@ -36,6 +36,8 @@ SOCIAL_NOTIFICATION_TYPES = (
     NotificationTypeEnum.REACTION,
     NotificationTypeEnum.COMMENT,
     NotificationTypeEnum.POST_LIKED,
+    NotificationTypeEnum.STORY_SHARED,
+    NotificationTypeEnum.POST_SHARED,
     NotificationTypeEnum.FOLLOW_REQUESTED,
     NotificationTypeEnum.MENTION_REQUESTED,
     NotificationTypeEnum.FOLLOW,

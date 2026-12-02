@@ -521,6 +521,12 @@ class NotificationTypeEnum(models.TextChoices):
     MEMBER_REQUEST_REJECTED = "member_request_rejected", "Member Request Rejected"
     GYM_INVITE = "gym_invite", "Gym Invitation"
     FOLLOW = "follow", "Follow"
+    STORY_SHARED = "story_shared", "Story shared"
+    NEW_ENQUIRY = "new_enquiry", "New gym enquiry"
+    MEMBERSHIP_EXPIRING = "membership_expiring", "Membership expiring"
+    MEMBERSHIP_EXPIRED = "membership_expired", "Membership expired"
+    POST_SHARED = "post_shared", "Post shared"
+    MEMBER_INVITATION = "member_invitation", "Member invitation"
     SYSTEM = "system", "System Notification"
 
 

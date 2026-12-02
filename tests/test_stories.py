@@ -150,6 +150,25 @@ def story_users(db):
 
 @pytest.mark.django_db
 class TestStoryUploadAndValidation:
+    def test_public_moment_share_inherits_expiry_and_notifies_owner(self, story_users):
+        from apps.notifications.models import Notification
+
+        alice, bob = story_users["alice"], story_users["bob"]
+        api = "/api/v1/moments/"
+        source = _auth_client(alice).post(api, {"media_url": "https://cdn.example.com/photo.jpg"}, format="json")
+        assert source.status_code == 201
+        payload = {"source_story_id": source.data["id"]}
+        client = _auth_client(bob)
+        share = client.post(api, payload, format="json")
+        assert share.status_code == 201, share.data
+        assert share.data["expires_at"] == source.data["expires_at"]
+        assert str(share.data["source_story_id"]) == str(source.data["id"])
+        assert Notification.objects.filter(recipient=alice, actor=bob, notification_type="story_shared").count() == 1
+        Story.objects.filter(pk=source.data["id"]).update(privacy="private")
+        assert client.post(api, payload, format="json").status_code == 404
+        assert _auth_client(story_users["carol"]).get(f"{api}{share.data['id']}/").status_code == 404
+
+
     def test_public_user_uploads_single_image_default_18h_lifetime(
         self, story_users, django_capture_on_commit_callbacks
     ):

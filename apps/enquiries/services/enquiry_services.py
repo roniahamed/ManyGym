@@ -101,6 +101,15 @@ def create_enquiry(
         summary=(summary or "").strip(),
         notes=clean_notes,
     )
+    if gym_obj.owner_user_id:
+        from apps.notifications.services import send_notification
+
+        send_notification(
+            gym_obj.owner_user, "new_enquiry", "New gym enquiry",
+            f"{first_name} {last_name} submitted an enquiry to {gym_obj.name}.",
+            gym=gym_obj, target_type="enquiry", target_id=str(enquiry.id),
+            event_key=f"new_enquiry:{enquiry.id}",
+        )
     return enquiry
 
 
