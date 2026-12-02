@@ -1,4 +1,5 @@
 import uuid
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -316,3 +317,14 @@ class PostComment(OptimizedMediaMixin, models.Model):
     def __str__(self):
         snippet = (self.comment_text or self.media_type or "Comment")[:30]
         return f"Comment({self.id}) on Post {self.source_post_id}: {snippet}"
+
+
+class PostMentionRequest(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    post = models.ForeignKey(GymPost, related_name="mention_requests", on_delete=models.CASCADE)
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    status = models.CharField(max_length=12, choices=[(s, s) for s in ("pending", "approved", "declined")], default="pending")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["post", "recipient"], name="unique_post_mention")]

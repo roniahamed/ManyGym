@@ -6,7 +6,6 @@ Provides optimized, N+1-safe queries for user notifications and badge counts.
 import uuid
 from typing import Any, Optional
 
-from django.db import models
 from django.db.models import QuerySet
 
 from apps.gyms.models import Gym
@@ -34,7 +33,7 @@ def list_notifications(
             "actor_gym",
             "gym",
         )
-        .filter(recipient=user)
+        .filter(recipient=user, visible=True)
     )
 
     if gym is not None:
@@ -52,7 +51,7 @@ def list_notifications(
     if target_id:
         qs = qs.filter(target_id=str(target_id).strip())
 
-    return qs.order_by("-created_at")
+    return qs.order_by("-latest_activity_at", "-id")
 
 
 def get_unread_notification_count(user: User, gym: Optional[Gym] = None) -> int:
@@ -60,7 +59,7 @@ def get_unread_notification_count(user: User, gym: Optional[Gym] = None) -> int:
     Returns total count of unread notifications for the user.
     Leverages compound database index on (recipient, is_read, -created_at).
     """
-    qs = Notification.objects.filter(recipient=user, is_read=False)
+    qs = Notification.objects.filter(recipient=user, read_at=None, visible=True)
     if gym is not None:
         qs = qs.filter(gym=gym)
     return qs.count()
@@ -85,11 +84,9 @@ def get_notification_by_id(
         "actor__profile",
         "actor_gym",
         "gym",
-    ).filter(id=n_uuid)
+    ).filter(id=n_uuid, recipient=user, visible=True)
 
     if gym is not None:
-        qs = qs.filter(models.Q(recipient=user) | models.Q(gym=gym))
-    else:
-        qs = qs.filter(recipient=user)
+        qs = qs.filter(gym=gym)
 
     return qs.first()

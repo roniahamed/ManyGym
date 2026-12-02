@@ -642,10 +642,7 @@ def _dispatch_comment_notification(
         if not recipient or recipient.id == actor_user.id:
             return
 
-        actor_display = actor_user.email
-        profile = getattr(actor_user, "profile", None)
-        if profile and (profile.first_name or profile.last_name):
-            actor_display = f"{profile.first_name} {profile.last_name}".strip()
+        actor_display = f"{actor_user.first_name} {actor_user.last_name}".strip() or actor_user.email
         if gym and owner_type == PostOwnerTypeEnum.GYM:
             actor_display = gym.name
 
@@ -660,9 +657,11 @@ def _dispatch_comment_notification(
             notification_type=notif_type,
             title=title,
             body=body,
-            target_type="comment" if source_comment is not None else "post",
+            target_type="comment",
+            event_key=f"{notif_type}:{comment.id}",
+            occurred_at=comment.created_at,
             target_id=str(comment.id),
-            action_url=f"/posts/{source_post.id}",
+            action_url=f"/api/v1/comments/{comment.id}/",
             data={
                 "post_id": str(source_post.id),
                 "comment_id": str(comment.id),

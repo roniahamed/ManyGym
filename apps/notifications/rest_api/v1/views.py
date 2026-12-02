@@ -7,6 +7,12 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from django.core import signing
+from django.db.models import Q, Count
+from django.utils.dateparse import parse_datetime
+from rest_framework.exceptions import ValidationError
+from apps.notifications.preferences import CHANNEL_DEFAULTS, CATEGORIES
+from apps.notifications.models import NotificationPreference
 from apps.gyms.models import Gym
 from apps.notifications.permissions import IsNotificationRecipient
 from apps.notifications.rest_api.v1.serializers import (
@@ -17,6 +23,9 @@ from apps.notifications.rest_api.v1.serializers import (
     DeviceTokenRegisterSerializer,
     DeviceTokenUnregisterSerializer,
     MarkAllReadResponseSerializer,
+    PreferenceSerializer,
+    ReadVersionSerializer,
+    request_statuses,
     NotificationDetailSerializer,
     NotificationFilterSerializer,
     NotificationPaginatedResponseSerializer,
@@ -95,6 +104,7 @@ class NotificationListView(APIView):
                 required=False,
                 description="Filter by target resource UUID or identifier.",
             ),
+            OpenApiParameter(name="cursor", type=str, description="Send an empty cursor for the first cursor page."),
             OpenApiParameter(
                 name="page",
                 type=int,
@@ -135,9 +145,28 @@ class NotificationListView(APIView):
         )
 
         # 3. Paginate and return response
+        queryset = queryset.annotate(distinct_actors=Count("events__actor", distinct=True))
+        if "cursor" in request.query_params:
+            cursor = request.query_params["cursor"]
+            try:
+                size = min(100, max(1, int(request.query_params.get("page_size", 20))))
+                if cursor:
+                    timestamp, item_id = signing.loads(cursor, salt="notification-feed")
+                    instant = parse_datetime(timestamp)
+                    queryset = queryset.filter(Q(latest_activity_at__lt=instant) |
+                                               Q(latest_activity_at=instant, pk__lt=uuid.UUID(item_id)))
+            except (ValueError, signing.BadSignature):
+                raise ValidationError("Invalid cursor or page size.")
+            page = list(queryset[:size + 1])
+            more = len(page) > size
+            page = page[:size]
+            next_cursor = signing.dumps([page[-1].latest_activity_at.isoformat(), str(page[-1].pk)],
+                                        salt="notification-feed") if more else None
+            return Response({"results": NotificationDetailSerializer(page, many=True, context={
+                "request_statuses": request_statuses(page)}).data, "next_cursor": next_cursor})
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(queryset, request)
-        serializer = NotificationDetailSerializer(page, many=True)
+        serializer = NotificationDetailSerializer(page, many=True, context={"request_statuses": request_statuses(page)})
         return paginator.get_paginated_response(serializer.data)
 
 
@@ -208,6 +237,7 @@ class NotificationBatchMarkReadView(APIView):
         active_gym = _resolve_request_gym(request)
         count = mark_notifications_batch_as_read(
             notification_ids=serializer.validated_data["notification_ids"],
+            versions=serializer.validated_data.get("versions"),
             user=request.user,
             gym=active_gym,
         )
@@ -291,6 +321,7 @@ class NotificationMarkReadView(APIView):
     @extend_schema(
         tags=["Notifications"],
         summary="Mark Notification as Read",
+        request=ReadVersionSerializer,
         description="Marks a specific notification as read and records read timestamp.",
         responses={
             200: NotificationDetailSerializer,
@@ -300,7 +331,10 @@ class NotificationMarkReadView(APIView):
     )
     def patch(self, request, notification_id):
         active_gym = _resolve_request_gym(request)
-        notification = mark_notification_as_read(notification_id=notification_id, user=request.user, gym=active_gym)
+        data = ReadVersionSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        notification = mark_notification_as_read(notification_id=notification_id, user=request.user, gym=active_gym,
+                                                 version=data.validated_data["version"])
         serializer = NotificationDetailSerializer(notification)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -399,3 +433,28 @@ class DeviceTokenUnregisterView(APIView):
             {"unregistered": True, "message": "Device token unregistered successfully."},
             status=status.HTTP_200_OK,
         )
+
+
+class NotificationPreferencesView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=PreferenceSerializer(many=True))
+    def get(self, request):
+        overrides = {(p.category, p.channel): p.enabled
+                     for p in NotificationPreference.objects.filter(user=request.user)}
+        return Response([{"category": category, "channel": channel,
+                          "enabled": overrides.get((category, channel), default)}
+                         for category in CATEGORIES for channel, default in CHANNEL_DEFAULTS.items()])
+
+    @extend_schema(request=PreferenceSerializer, responses=PreferenceSerializer)
+    def patch(self, request):
+        data = PreferenceSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        category, channel, enabled = (data.validated_data[k] for k in ("category", "channel", "enabled"))
+        settings = NotificationPreference.objects.filter(user=request.user, category=category, channel=channel)
+        if enabled == CHANNEL_DEFAULTS[channel]:
+            settings.delete()
+        else:
+            NotificationPreference.objects.update_or_create(user=request.user, category=category,
+                                                            channel=channel, defaults={"enabled": enabled})
+        return Response(data.data)

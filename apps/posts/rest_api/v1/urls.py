@@ -17,7 +17,12 @@ from apps.reactions.rest_api.v1.views import (
     PostReactionSummaryView,
 )
 
+from .mention_views import PostMentionsView, MentionDecisionView
+
 urlpatterns = [
+    path("<uuid:post_id>/mentions/", PostMentionsView.as_view()),
+    path("mention-requests/<uuid:request_id>/approve/", MentionDecisionView.as_view(), {"decision": "approved"}),
+    path("mention-requests/<uuid:request_id>/decline/", MentionDecisionView.as_view(), {"decision": "declined"}),
     path("", GymFeedView.as_view(), name="gym-post-feed"),
     path("feed/", GymFeedView.as_view(), name="gym-post-feed-alias"),
     path("my/", MyPostsFeedView.as_view(), name="my-posts-feed"),

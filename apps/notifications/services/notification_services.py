@@ -9,12 +9,14 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from django.db import models
+from django.db import IntegrityError, models, transaction
+from django.core.mail import send_mail
 from django.utils import timezone
 
 from apps.gyms.models import Gym, GymBlockedUser
 from apps.messaging.services.device_key_services import broadcast_realtime_event
-from apps.notifications.models import Notification
+from apps.notifications.preferences import channels_for
+from apps.notifications.models import Notification, NotificationEvent
 from apps.notifications.tasks import (
     send_message_push_task,
     send_push_notification_task,
@@ -33,6 +35,9 @@ DEBOUNCE_WINDOW_SECONDS = 5
 SOCIAL_NOTIFICATION_TYPES = (
     NotificationTypeEnum.REACTION,
     NotificationTypeEnum.COMMENT,
+    NotificationTypeEnum.POST_LIKED,
+    NotificationTypeEnum.FOLLOW_REQUESTED,
+    NotificationTypeEnum.MENTION_REQUESTED,
     NotificationTypeEnum.FOLLOW,
     NotificationTypeEnum.MEMBER_REQUEST,
 )
@@ -112,6 +117,8 @@ def send_notification(
     action_url: str = "",
     data: Optional[Dict[str, Any]] = None,
     send_push: bool = True,
+    event_key: Optional[str] = None,
+    occurred_at: Optional[datetime.datetime] = None,
 ) -> Optional[Notification]:
     """
     Universal in-app and push notification dispatcher.
@@ -167,7 +174,8 @@ def send_notification(
     # 6. Anti-Spam Debouncing: Only for high-frequency social actions (reactions and comments)
     target_id_str = str(target_id) if target_id else ""
     if (
-        target_type
+        not event_key
+        and target_type
         and target_id_str
         and notification_type in (NotificationTypeEnum.REACTION, NotificationTypeEnum.COMMENT)
     ):
@@ -204,55 +212,75 @@ def send_notification(
     if actor_gym:
         payload_data["actor_gym_id"] = str(actor_gym.id)
 
-    # 8. Persist in-app notification record (single atomic INSERT, no nested savepoint)
-    notification = Notification.objects.create(
-        recipient=recipient,
-        actor=actor,
-        actor_gym=actor_gym,
-        gym=gym,
-        notification_type=notification_type,
-        title=title.strip(),
-        body=body.strip(),
-        data=payload_data,
-        target_type=target_type,
-        target_id=target_id_str,
-        action_url=action_url,
-        is_read=False,
+    # Use source time so delayed likes enter their original daily group.
+    occurred_at = occurred_at or timezone.now()
+    event_key = event_key or str(uuid.uuid4())
+    group_key = event_key
+    if notification_type == NotificationTypeEnum.POST_LIKED:
+        day = occurred_at.astimezone(datetime.timezone.utc).date()
+        group_key = f"post_liked:{target_id_str}:{day}"
+
+    channels = channels_for(recipient, notification_type)
+    if not channels["in_app"]:
+        group_key = event_key
+    fields = dict(
+        notification_type=notification_type, actor=actor, actor_gym=actor_gym, gym=gym,
+        title=title.strip(), body=body.strip(), target_type=target_type, target_id=target_id_str,
+        action_url=action_url, data=payload_data, latest_activity_at=occurred_at,
     )
+    try:
+        with transaction.atomic():
+            if group_key == event_key:
+                # This source action owns a single item. Both inserts succeed or roll back together.
+                notification = Notification.all_items.create(
+                    recipient=recipient, group_key=group_key, visible=channels["in_app"], **fields)
+                NotificationEvent.objects.create(notification=notification, recipient=recipient, actor=actor,
+                                                 event_key=event_key, created_at=occurred_at)
+                notification.distinct_actors = int(actor is not None)
+            else:
+                notification, created = Notification.all_items.select_for_update().get_or_create(
+                    recipient=recipient, group_key=group_key, defaults={**fields, "visible": channels["in_app"]},
+                )
+                event, inserted = NotificationEvent.objects.get_or_create(
+                    recipient=recipient, event_key=event_key,
+                    defaults={"notification": notification, "actor": actor, "created_at": occurred_at},
+                )
+                if not inserted:
+                    if created and event.notification_id != notification.pk:
+                        notification.delete()
+                    return event.notification
 
-    # 9. Prepare realtime payload
-    realtime_payload = {
-        "id": str(notification.id),
-        "notification_type": notification.notification_type,
-        "title": notification.title,
-        "body": notification.body,
-        "target_type": notification.target_type,
-        "target_id": notification.target_id,
-        "action_url": notification.action_url,
-        "data": notification.data,
-        "is_read": False,
-        "created_at": notification.created_at.isoformat(),
-    }
+                if not created:
+                    if occurred_at >= notification.latest_activity_at:
+                        for key, value in fields.items():
+                            setattr(notification, key, value)
+                    notification.version += 1
+                    if channels["in_app"]:
+                        notification.visible = True
+                        notification.is_read = False
+                        notification.read_at = None
+                    notification.save()
 
-    # 10. Channels to notify
-    channels_to_notify = [f"chat_user_{recipient.id}"]
-    if gym:
-        channels_to_notify.append(f"chat_gym_{gym.id}")
+            if channels["in_app"]:
+                from apps.notifications.rest_api.v1.serializers import NotificationDetailSerializer
+                payload = NotificationDetailSerializer(notification).data
+                rooms = [f"chat_user_{recipient.id}"]
+                if gym and notification_type != NotificationTypeEnum.MEMBER_REQUEST:
+                    rooms.append(f"chat_gym_{gym.id}")
+                transaction.on_commit(lambda: _dispatch_realtime_broadcast_safely(
+                    rooms, "incoming_notification", payload))
+            if channels["push"] and send_push:
+                transaction.on_commit(lambda: _dispatch_push_task_safely(
+                    str(recipient.id), title, body, {**payload_data, "notification_id": str(notification.id)}))
+            if channels["email"]:
+                transaction.on_commit(lambda: send_mail(title, body, None, [recipient.email]), robust=True)
 
-    _dispatch_realtime_broadcast_safely(
-        channels=channels_to_notify,
-        event_type="incoming_notification",
-        payload=realtime_payload,
-    )
-
-    # 11. Asynchronously dispatch mobile FCM push notification via Celery
-    if send_push:
-        _dispatch_push_task_safely(
-            recipient_id=str(recipient.id),
-            title=title,
-            body=body,
-            data=payload_data,
-        )
+    except IntegrityError:
+        previous = NotificationEvent.objects.select_related("notification").filter(
+            recipient=recipient, event_key=event_key).first()
+        if previous is None:
+            raise
+        return previous.notification
 
     return notification
 
@@ -294,6 +322,7 @@ def mark_notification_as_read(
     notification_id: Any,
     user: User,
     gym: Optional[Gym] = None,
+    version: int = 1,
 ) -> Notification:
     """Marks a single notification as read."""
     try:
@@ -301,21 +330,17 @@ def mark_notification_as_read(
     except (ValueError, TypeError, AttributeError):
         raise ResourceNotFoundError("Notification not found or access denied.")
 
-    qs = Notification.objects.filter(id=n_uuid)
+    qs = Notification.objects.filter(id=n_uuid, visible=True, recipient=user)
     if gym is not None:
-        qs = qs.filter(models.Q(recipient=user) | models.Q(gym=gym))
-    else:
-        qs = qs.filter(recipient=user)
+        qs = qs.filter(gym=gym)
 
     notification = qs.first()
     if not notification:
         raise ResourceNotFoundError("Notification not found or access denied.")
 
-    if not notification.is_read:
-        notification.is_read = True
-        notification.read_at = timezone.now()
-        notification.save(update_fields=["is_read", "read_at", "updated_at"])
-
+    now = timezone.now()
+    qs.filter(version=version, is_read=False).update(is_read=True, read_at=now, updated_at=now)
+    notification.refresh_from_db()
     return notification
 
 
@@ -323,6 +348,7 @@ def mark_notifications_batch_as_read(
     notification_ids: List[Any],
     user: User,
     gym: Optional[Gym] = None,
+    versions: Optional[dict] = None,
 ) -> int:
     """
     Atomically marks a specific batch of notification UUIDs as read.
@@ -341,11 +367,12 @@ def mark_notifications_batch_as_read(
     if not valid_uuids:
         return 0
 
-    qs = Notification.objects.filter(id__in=valid_uuids, is_read=False)
+    matches = models.Q(pk__in=[])
+    for pk in valid_uuids:
+        matches |= models.Q(pk=pk, version=(versions or {}).get(str(pk), 1))
+    qs = Notification.objects.filter(matches, recipient=user, visible=True, is_read=False)
     if gym is not None:
-        qs = qs.filter(models.Q(recipient=user) | models.Q(gym=gym))
-    else:
-        qs = qs.filter(recipient=user)
+        qs = qs.filter(gym=gym)
 
     now = timezone.now()
     return qs.update(is_read=True, read_at=now, updated_at=now)
@@ -356,7 +383,7 @@ def mark_all_notifications_as_read(user: User, gym: Optional[Gym] = None) -> int
     Atomically marks all unread notifications for a user (and optional gym) as read.
     Returns the number of updated records.
     """
-    qs = Notification.objects.filter(recipient=user, is_read=False)
+    qs = Notification.objects.filter(recipient=user, visible=True, is_read=False)
     if gym is not None:
         qs = qs.filter(gym=gym)
 
@@ -366,14 +393,14 @@ def mark_all_notifications_as_read(user: User, gym: Optional[Gym] = None) -> int
 
 def clear_read_notifications(user: User, gym: Optional[Gym] = None) -> int:
     """
-    Permanently purges all read notifications for a user (or active gym workspace).
+    Removes read items from the feed while retaining event keys for retries.
     Returns the count of purged records.
     """
-    qs = Notification.objects.filter(recipient=user, is_read=True)
+    qs = Notification.objects.filter(recipient=user, visible=True, is_read=True)
     if gym is not None:
         qs = qs.filter(gym=gym)
 
-    deleted_count, _ = qs.delete()
+    deleted_count = qs.update(visible=False)
     return deleted_count
 
 
@@ -382,21 +409,19 @@ def delete_notification(
     user: User,
     gym: Optional[Gym] = None,
 ) -> bool:
-    """Permanently deletes a notification owned by the authenticated user or gym."""
+    """Removes an item from its recipient’s feed."""
     try:
         n_uuid = uuid.UUID(str(notification_id))
     except (ValueError, TypeError, AttributeError):
         raise ResourceNotFoundError("Notification not found or access denied.")
 
-    qs = Notification.objects.filter(id=n_uuid)
+    qs = Notification.objects.filter(id=n_uuid, visible=True, recipient=user)
     if gym is not None:
-        qs = qs.filter(models.Q(recipient=user) | models.Q(gym=gym))
-    else:
-        qs = qs.filter(recipient=user)
+        qs = qs.filter(gym=gym)
 
     notification = qs.first()
     if not notification:
         raise ResourceNotFoundError("Notification not found or access denied.")
 
-    notification.delete()
+    qs.update(visible=False)
     return True

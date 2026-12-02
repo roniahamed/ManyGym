@@ -169,31 +169,33 @@ def create_member_request(
     except Exception:
         pass
 
-    try:
-        from apps.notifications.services import send_notification
-        from common.enums import NotificationTypeEnum
+    from apps.notifications.services import send_notification
+    from common.enums import NotificationTypeEnum
 
-        gym_recipient = getattr(gym, "owner_user", None) or getattr(gym, "creator", None)
-        if gym_recipient:
-            user_display = f"{user.first_name} {user.last_name}".strip() or user.email
-            send_notification(
-                recipient=gym_recipient,
-                actor=user,
-                gym=gym,
-                notification_type=NotificationTypeEnum.MEMBER_REQUEST,
-                title="New Member Joining Request",
-                body=f"{user_display} requested to join {gym.name}.",
-                target_type="member_request",
-                target_id=str(member_request.id),
-                action_url=f"/gyms/{gym.id}/requests",
-                data={
-                    "request_id": str(member_request.id),
-                    "gym_id": str(gym.id),
-                    "applicant_email": user.email,
-                },
-            )
-    except Exception:
-        pass
+    staff_ids = GymStaffAssignment.objects.filter(
+        gym=gym, status=StaffStatus.ACTIVE, role__permissions__scope_code="members:edit"
+    ).values("user_id")
+    recipients = User.objects.filter(models.Q(pk=gym.owner_user_id) | models.Q(pk__in=staff_ids))
+    for gym_recipient in recipients.order_by("id"):
+        user_display = f"{user.first_name} {user.last_name}".strip() or user.email
+        send_notification(
+            recipient=gym_recipient,
+            actor=user,
+            gym=gym,
+            notification_type=NotificationTypeEnum.MEMBER_REQUEST,
+            title="New Member Joining Request",
+            body=f"{user_display} requested to join {gym.name}.",
+            event_key=f"member_request:{member_request.id}",
+            target_type="member_request",
+            target_id=str(member_request.id),
+            action_url=f"/api/v1/members/requests/{member_request.id}/",
+            data={
+                "request_id": str(member_request.id),
+                "gym_id": str(gym.id),
+                "applicant_email": user.email,
+            },
+        )
+
 
     return {
         "message": "Member joining request sent successfully.",
@@ -297,7 +299,7 @@ def accept_member_request(
 
     try:
         member_request = (
-            MemberRequest.objects.select_related("gym", "user", "interested_plan")
+            MemberRequest.objects.select_for_update(of=("self",)).select_related("gym", "user__profile", "interested_plan")
             .get(id=req_uuid, gym=gym)
         )
     except MemberRequest.DoesNotExist:
@@ -388,7 +390,8 @@ def accept_member_request(
         joining_status=MemberJoiningStatus.JOINED,
     )
     try:
-        member.full_clean()
+        # Both references were loaded from the locked request above.
+        member.full_clean(exclude=["gym", "user"])
         member.save()
     except ValidationError as exc:
         raise DomainValidationError(str(exc))
@@ -480,6 +483,7 @@ def accept_member_request(
                 actor_gym=gym,
                 gym=gym,
                 notification_type=NotificationTypeEnum.MEMBER_REQUEST_ACCEPTED,
+                event_key=f"member_request_accepted:{member_request.id}",
                 title="Member Request Approved",
                 body=f"Your request to join {gym.name} has been approved!",
                 target_type="member_request",
@@ -514,7 +518,7 @@ def reject_member_request(
 
     try:
         member_request = (
-            MemberRequest.objects.select_related("gym", "user")
+            MemberRequest.objects.select_for_update(of=("self",)).select_related("gym", "user")
             .get(id=req_uuid, gym=gym)
         )
     except MemberRequest.DoesNotExist:
@@ -571,6 +575,7 @@ def reject_member_request(
                 actor_gym=gym,
                 gym=gym,
                 notification_type=NotificationTypeEnum.MEMBER_REQUEST_REJECTED,
+                event_key=f"member_request_rejected:{member_request.id}",
                 title="Member Request Update",
                 body=f"Your request to join {gym.name} was not accepted.{reason_text}",
                 target_type="member_request",
@@ -602,7 +607,7 @@ def cancel_member_request(
         raise ResourceNotFoundError("Member request not found.")
 
     try:
-        member_request = MemberRequest.objects.select_related("gym").get(
+        member_request = MemberRequest.objects.select_for_update(of=("self",)).select_related("gym").get(
             id=req_uuid,
             user=user,
         )

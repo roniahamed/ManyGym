@@ -181,3 +181,14 @@ class MemberRoutineDetailView(APIView):
 
         updated_routine = get_member_routine_by_id(gym=gym, member_id=member_id, routine_id=routine_id)
         return Response(MemberRoutineDetailSerializer(updated_routine).data, status=status.HTTP_200_OK)
+
+
+class MyRoutineDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(responses=MemberRoutineDetailSerializer)
+    def get(self, request, routine_id):
+        from django.shortcuts import get_object_or_404
+        from apps.routines.models import MemberRoutine
+        routine = get_object_or_404(MemberRoutine, pk=routine_id, member__user=request.user)
+        return Response(MemberRoutineDetailSerializer(routine).data)

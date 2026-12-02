@@ -174,6 +174,8 @@ def toggle_or_set_reaction(
         # Different emoji clicked -> Switch reaction
         existing.reaction_item = reaction_item
         existing.save(update_fields=["reaction_item", "updated_at"])
+        if target_type == "post" and reaction_item.code == "like":
+            _dispatch_reaction_notification(actor_user, gym, owner_type, existing, reaction_item, target_type, target_obj)
         return existing, "updated", target_obj
 
     # New reaction
@@ -191,6 +193,7 @@ def toggle_or_set_reaction(
         actor_user=actor_user,
         gym=gym,
         owner_type=owner_type,
+        reaction=new_reaction,
         reaction_item=reaction_item,
         target_type=target_type,
         target_obj=target_obj,
@@ -203,6 +206,7 @@ def _dispatch_reaction_notification(
     actor_user: User,
     gym: Optional[Gym],
     owner_type: str,
+    reaction: Reaction,
     reaction_item: ReactionItem,
     target_type: str,
     target_obj: Any,
@@ -226,10 +230,7 @@ def _dispatch_reaction_notification(
         if not recipient or recipient.id == actor_user.id:
             return
 
-        actor_display = actor_user.email
-        profile = getattr(actor_user, "profile", None)
-        if profile and (profile.first_name or profile.last_name):
-            actor_display = f"{profile.first_name} {profile.last_name}".strip()
+        actor_display = f"{actor_user.first_name} {actor_user.last_name}".strip() or actor_user.email
         if gym and owner_type == PostOwnerTypeEnum.GYM:
             actor_display = gym.name
 
@@ -241,12 +242,14 @@ def _dispatch_reaction_notification(
             recipient=recipient,
             actor=actor_user,
             actor_gym=gym if owner_type == PostOwnerTypeEnum.GYM else None,
-            notification_type=NotificationTypeEnum.REACTION,
+            notification_type=(NotificationTypeEnum.POST_LIKED if target_type == "post" and reaction_item.code == "like" else NotificationTypeEnum.REACTION),
+            event_key=f"reaction:{reaction.id}:{reaction.updated_at.isoformat()}",
+            occurred_at=reaction.updated_at,
             title=title,
             body=body,
             target_type=target_type,
             target_id=str(target_obj.id),
-            action_url=f"/posts/{target_obj.id}" if target_type == "post" else "",
+            action_url=f"/api/v1/posts/{target_obj.id}/" if target_type == "post" else "",
             data={
                 "reaction_code": reaction_item.code,
                 "reaction_emoji": reaction_item.emoji,

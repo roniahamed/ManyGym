@@ -1,8 +1,13 @@
+import uuid
+
 from rest_framework import serializers
 
 from apps.gyms.models import Gym
 from apps.notifications.models import DeviceToken, Notification
-from apps.users.models import User
+from apps.users.models import User, UserFollowRequest
+from apps.members.models import MemberRequest
+from apps.posts.models import PostMentionRequest
+from apps.notifications.preferences import CATEGORIES, CHANNEL_DEFAULTS
 from common.enums import DevicePlatformEnum, NotificationTypeEnum
 from common.serializers import StrictCharField
 
@@ -114,24 +119,10 @@ class NotificationActorSerializer(serializers.Serializer):
     profile_photo = serializers.SerializerMethodField()
 
     def get_full_name(self, obj: User) -> str:
-        profile = getattr(obj, "profile", None)
-        if profile:
-            name = f"{profile.first_name} {profile.last_name}".strip()
-            if name:
-                return name
-        first_name = getattr(obj, "first_name", "") or ""
-        last_name = getattr(obj, "last_name", "") or ""
-        combined = f"{first_name} {last_name}".strip()
-        return combined or getattr(obj, "email", "")
+        return f"{obj.first_name} {obj.last_name}".strip() or obj.email
 
     def get_profile_photo(self, obj: User) -> str:
-        profile = getattr(obj, "profile", None)
-        if profile and profile.profile_photo:
-            try:
-                return profile.profile_photo.url
-            except Exception:
-                return ""
-        return ""
+        return getattr(getattr(obj, "profile", None), "avatar_url", "") or ""
 
 
 class NotificationGymSerializer(serializers.Serializer):
@@ -150,17 +141,86 @@ class NotificationGymSerializer(serializers.Serializer):
         return ""
 
 
+
+REQUEST_TYPES = {
+    "follow_requested": (UserFollowRequest, "/api/v1/users/follow-requests", "accept", "reject"),
+    "mention_requested": (PostMentionRequest, "/api/v1/posts/mention-requests", "approve", "decline"),
+    "member_request": (MemberRequest, "/api/v1/members/requests", "accept", "reject"),
+}
+
+
+def request_statuses(items):
+    statuses = {}
+    for kind, (model, *_) in REQUEST_TYPES.items():
+        ids = []
+        for item in items:
+            if item.notification_type == kind:
+                try:
+                    ids.append(uuid.UUID(str(item.target_id)))
+                except ValueError:
+                    continue
+        for pk, state in model.objects.filter(pk__in=ids).values_list("pk", "status"):
+            statuses[kind, str(pk)] = state
+    return statuses
+
+
+class PreferenceSerializer(serializers.Serializer):
+    category = serializers.ChoiceField(choices=list(CATEGORIES))
+    channel = serializers.ChoiceField(choices=list(CHANNEL_DEFAULTS))
+    enabled = serializers.BooleanField()
+
+
+class ReadVersionSerializer(serializers.Serializer):
+    version = serializers.IntegerField(min_value=1, default=1)
+
+
 class NotificationDetailSerializer(serializers.ModelSerializer):
     """Complete detail representation of an in-app notification record."""
     actor = NotificationActorSerializer(read_only=True, allow_null=True)
     actor_gym = NotificationGymSerializer(read_only=True, allow_null=True)
     gym = NotificationGymSerializer(read_only=True, allow_null=True)
 
+    actor_count = serializers.SerializerMethodField()
+    request_status = serializers.SerializerMethodField()
+    actions = serializers.SerializerMethodField()
+
+    def get_actor_count(self, obj) -> int:
+        if hasattr(obj, "distinct_actors"):
+            return obj.distinct_actors
+        return obj.events.exclude(actor=None).values("actor").distinct().count()
+
+    def get_request_status(self, obj) -> str | None:
+        if obj.notification_type not in REQUEST_TYPES:
+            return None
+        statuses = self.context.get("request_statuses")
+        if statuses is None:
+            statuses = request_statuses([obj])
+        return statuses.get((obj.notification_type, obj.target_id), "unavailable")
+
+    def get_actions(self, obj) -> dict[str, str]:
+        if self.get_request_status(obj) != "pending":
+            return {}
+        _, base, accept, decline = REQUEST_TYPES[obj.notification_type]
+        return {action: f"{base}/{obj.target_id}/{route}/"
+                for action, route in ((accept, accept), ("decline", decline))}
+
+    def to_representation(self, instance):
+        result = super().to_representation(instance)
+        if instance.notification_type == "post_liked":
+            actor = result["actor"] or {}
+            gym = result["actor_gym"] or {}
+            name = gym.get("name") or actor.get("full_name") or "Someone"
+            others = result["actor_count"] - 1
+            suffix = "" if others <= 0 else f" and {others} other" + ("s" if others > 1 else "")
+            result["title"] = result["body"] = f"{name}{suffix} liked your post"
+        return result
+
     class Meta:
         model = Notification
         fields = [
             "id",
             "notification_type",
+            "group_key", "version", "latest_activity_at", "actor_count", "request_status", "actions",
             "title",
             "body",
             "data",
@@ -189,6 +249,7 @@ class MarkAllReadResponseSerializer(serializers.Serializer):
 
 class BatchMarkReadSerializer(serializers.Serializer):
     """Payload for marking multiple specific notifications as read."""
+    versions = serializers.DictField(child=serializers.IntegerField(min_value=1), required=False)
     notification_ids = serializers.ListField(
         child=serializers.UUIDField(),
         allow_empty=False,

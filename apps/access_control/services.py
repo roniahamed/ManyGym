@@ -299,6 +299,7 @@ def invite_staff_member(gym: Gym, user_email: str, role_id: str) -> GymStaffAssi
             actor_gym=gym,
             gym=gym,
             notification_type=NotificationTypeEnum.GYM_INVITE,
+            event_key=f"gym_invite:{assignment.id}",
             title="Gym Staff Invitation",
             body=f"You have been invited to join {gym.name} as {role.name}.",
             target_type="gym",

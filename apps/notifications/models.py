@@ -1,4 +1,5 @@
 import uuid
+from django.utils import timezone
 from django.conf import settings
 from django.db import models
 from common.enums import DevicePlatformEnum, NotificationTypeEnum
@@ -43,6 +44,11 @@ class DeviceToken(models.Model):
         return f"{self.user.email} - {self.platform} ({self.device_id or 'unknown'})"
 
 
+class FeedManager(models.Manager):
+    def get_queryset(self):
+        return super().get_queryset().filter(visible=True)
+
+
 class Notification(models.Model):
     """
     Persistent in-app notification record for non-message events
@@ -77,6 +83,12 @@ class Notification(models.Model):
         on_delete=models.SET_NULL,
         related_name="gym_acted_notifications",
     )
+    objects = FeedManager()
+    all_items = models.Manager()
+    group_key = models.CharField(max_length=255, default=uuid.uuid4)
+    version = models.PositiveIntegerField(default=1)
+    latest_activity_at = models.DateTimeField(default=timezone.now)
+    visible = models.BooleanField(default=True)
     notification_type = models.CharField(
         max_length=50,
         choices=NotificationTypeEnum.choices,
@@ -97,8 +109,14 @@ class Notification(models.Model):
         db_table = "notifications"
         verbose_name = "Notification"
         verbose_name_plural = "Notifications"
-        ordering = ["-created_at"]
+        ordering = ["-latest_activity_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(fields=["recipient", "group_key"], name="notif_recipient_group"),
+            models.UniqueConstraint(fields=["id", "recipient"], name="notif_id_recipient"),
+        ]
         indexes = [
+            models.Index(fields=["recipient", "-latest_activity_at", "-id"], name="notif_feed_cursor"),
+            models.Index(fields=["recipient"], condition=models.Q(read_at=None, visible=True), name="notif_unread"),
             models.Index(fields=["recipient", "is_read", "-created_at"], name="idx_notif_rcpt_read_created"),
             models.Index(fields=["recipient", "-created_at"], name="idx_notif_rcpt_created"),
             models.Index(fields=["gym", "is_read", "-created_at"], name="idx_notif_gym_read_created"),
@@ -107,3 +125,28 @@ class Notification(models.Model):
 
     def __str__(self):
         return f"[{self.notification_type}] {self.recipient.email}: {self.title}"
+
+
+class NotificationEvent(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    notification = models.ForeignKey(Notification, related_name="events", on_delete=models.CASCADE)
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    event_key = models.CharField(max_length=255)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "notification_events"
+        constraints = [models.UniqueConstraint(fields=["recipient", "event_key"], name="notif_source_event")]
+
+
+class NotificationPreference(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    category = models.CharField(max_length=32)
+    channel = models.CharField(max_length=16)
+    enabled = models.BooleanField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "notification_preferences"
+        constraints = [models.UniqueConstraint(fields=["user", "category", "channel"], name="notif_user_setting")]

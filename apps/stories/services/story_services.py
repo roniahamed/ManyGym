@@ -630,6 +630,7 @@ def create_story_reply(
         send_notification(
             recipient=recipient,
             notification_type=NotificationTypeEnum.COMMENT,
+            event_key=f"moment_reply:{reply.id}",
             title=f"{actor_name} replied to your moment",
             body=cleaned_msg[:150],
             actor=user,

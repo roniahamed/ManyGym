@@ -164,6 +164,11 @@ def assign_routine_to_member(
     except Exception:
         pass
 
+    if member.user_id:
+        from apps.notifications.services import send_notification
+        send_notification(member.user, "workout_assigned", "Workout assigned", "Workout assigned by " + gym.name,
+                          actor_gym=gym, target_type="routine_assignment", target_id=member_routine.id,
+                          action_url=f"/api/v1/me/routines/{member_routine.id}/", event_key=f"workout_assigned:{member_routine.id}")
     return member_routine
 
 

@@ -7,7 +7,10 @@ from apps.routines.rest_api.v1.views import (
     MemberRoutineDetailView,
 )
 
+from apps.routines.rest_api.v1.views.assignment_views import MyRoutineDetailView
+
 urlpatterns = [
+    path("me/routines/<uuid:routine_id>/", MyRoutineDetailView.as_view(), name="my-routine-detail"),
     # 6.1 Routine Templates
     path("routine-templates/", RoutineTemplateListCreateView.as_view(), name="routine-template-list-create"),
     path("routine-templates/<uuid:template_id>/", RoutineTemplateDetailView.as_view(), name="routine-template-detail"),

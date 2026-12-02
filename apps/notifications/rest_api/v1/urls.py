@@ -5,6 +5,7 @@ from apps.notifications.rest_api.v1.views import (
     NotificationBatchMarkReadView,
     NotificationClearReadView,
     NotificationDetailView,
+    NotificationPreferencesView,
     NotificationListView,
     NotificationMarkAllReadView,
     NotificationMarkReadView,
@@ -14,6 +15,7 @@ from apps.notifications.rest_api.v1.views import (
 app_name = "notifications"
 
 urlpatterns = [
+    path("preferences/", NotificationPreferencesView.as_view(), name="notification-preferences"),
     # In-app notifications list & filters
     path("", NotificationListView.as_view(), name="notification-list"),
     path("unread-count/", NotificationUnreadCountView.as_view(), name="notification-unread-count"),

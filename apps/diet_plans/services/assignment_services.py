@@ -119,6 +119,11 @@ def assign_diet_plan_to_member(
         assignment_id=str(assignment.id),
     )
 
+    if locked_membership.user_id:
+        from apps.notifications.services import send_notification
+        send_notification(locked_membership.user, "diet_assigned", "Diet plan assigned", "Diet plan assigned by " + gym.name,
+                          actor_gym=gym, target_type="diet_assignment", target_id=assignment.id,
+                          action_url=f"/api/v1/me/diet-plans/{assignment.id}/", event_key=f"diet_assigned:{assignment.id}")
     return assignment
 
 

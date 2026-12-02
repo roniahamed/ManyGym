@@ -129,12 +129,16 @@ def follow_user(follower: User, target_user_id) -> Tuple[Union[UserFollow, UserF
         if pending_req:
             return pending_req, False
 
-        req_obj, created = UserFollowRequest.objects.update_or_create(
+        req_obj, created = UserFollowRequest.objects.get_or_create(
             requester=follower,
             target_user=target_user,
-            defaults={"status": FollowRequestStatus.PENDING},
+            status=FollowRequestStatus.PENDING,
         )
-        return req_obj, True
+        from apps.notifications.services import send_notification
+        send_notification(target_user, "follow_requested", "Follow request", "You have a new follow request.",
+                          actor=follower, target_type="follow_request", target_id=req_obj.id,
+                          action_url="/api/v1/users/follow-requests/", event_key=f"follow_requested:{req_obj.id}")
+        return req_obj, created
 
     # Automatic follow (default)
     follow_instance, created = UserFollow.objects.get_or_create(
@@ -207,7 +211,7 @@ def accept_follow_request(target_user: User, identifier) -> Tuple[UserFollow, Us
         raise DomainValidationError("Invalid ID format.")
 
     req = (
-        UserFollowRequest.objects.select_related("requester", "target_user")
+        UserFollowRequest.objects.select_for_update(of=("self",)).select_related("requester", "target_user")
         .filter(
             models.Q(id=ident_uuid) | models.Q(requester_id=ident_uuid),
             target_user=target_user,
@@ -242,7 +246,7 @@ def reject_follow_request(target_user: User, identifier) -> UserFollowRequest:
         raise DomainValidationError("Invalid ID format.")
 
     req = (
-        UserFollowRequest.objects.select_related("requester", "target_user")
+        UserFollowRequest.objects.select_for_update(of=("self",)).select_related("requester", "target_user")
         .filter(
             models.Q(id=ident_uuid) | models.Q(requester_id=ident_uuid),
             target_user=target_user,
@@ -272,7 +276,7 @@ def cancel_follow_request(requester: User, identifier) -> UserFollowRequest:
         raise DomainValidationError("Invalid ID format.")
 
     req = (
-        UserFollowRequest.objects.select_related("requester", "target_user")
+        UserFollowRequest.objects.select_for_update(of=("self",)).select_related("requester", "target_user")
         .filter(
             models.Q(id=ident_uuid) | models.Q(target_user_id=ident_uuid),
             requester=requester,
