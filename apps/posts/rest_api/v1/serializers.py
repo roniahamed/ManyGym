@@ -175,7 +175,31 @@ class _PostAuthorMixin:
                 is_owner_or_staff = obj.gym_id in staff_or_owned
         if not is_owner_or_staff:
             return []
+        audience_map = self.context.get("_audience_user_ids_map")
+        if isinstance(audience_map, dict) and obj.id in audience_map:
+            return [str(uid) for uid in audience_map[obj.id]]
         return [str(u.id) for u in obj.audience_users.all()]
+
+
+class _GymPostListBatchSerializer(serializers.ListSerializer):
+    """Batch-loads audience_users in 1 query only when any serialized post uses custom follower audience."""
+
+    def to_representation(self, data):
+        items = list(data)
+        audience_privacies = (PostPrivacyEnum.ONLY_FOLLOWERS, PostPrivacyEnum.EXCEPT_FOLLOWERS)
+        target_ids = set()
+        for item in items:
+            for candidate in (item, getattr(item, "source_post", None), getattr(item, "root_source_post", None)):
+                if candidate is not None and candidate.privacy in audience_privacies:
+                    target_ids.add(candidate.id)
+        if target_ids:
+            audience_map = {pid: set() for pid in target_ids}
+            for post_id, user_id in GymPost.audience_users.through.objects.filter(
+                gympost_id__in=target_ids
+            ).values_list("gympost_id", "user_id"):
+                audience_map[post_id].add(user_id)
+            self.context["_audience_user_ids_map"] = audience_map
+        return super().to_representation(items)
 
 
 class SourcePostSummarySerializer(_PostAuthorMixin, serializers.ModelSerializer):
@@ -194,6 +218,7 @@ class SourcePostSummarySerializer(_PostAuthorMixin, serializers.ModelSerializer)
 
     class Meta:
         model = GymPost
+        list_serializer_class = _GymPostListBatchSerializer
         fields = [
             "id",
             "owner_type",
@@ -240,6 +265,7 @@ class GymPostListSerializer(_PostAuthorMixin, serializers.ModelSerializer):
 
     class Meta:
         model = GymPost
+        list_serializer_class = _GymPostListBatchSerializer
         fields = [
             "id",
             "owner_type",
@@ -275,6 +301,9 @@ class GymPostListSerializer(_PostAuthorMixin, serializers.ModelSerializer):
         request = self.context.get("request")
         requesting_user = getattr(request, "user", None) if request else None
         social_ctx = self._get_social_context()
+        audience_map = self.context.get("_audience_user_ids_map")
+        if isinstance(audience_map, dict):
+            social_ctx = {**social_ctx, "_audience_user_ids_map": audience_map}
         return can_view_post_with_context(obj.source_post, requesting_user, social_ctx)
 
     def get_source_post(self, obj):

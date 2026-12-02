@@ -112,9 +112,6 @@ def _build_base_stories_queryset(requesting_user: Optional[User] = None) -> Quer
         "root_source_post__author_user",
         "root_source_post__author_user__profile",
         "root_source_post__author_user__settings",
-    ).prefetch_related(
-        "source_post__audience_users",
-        "root_source_post__audience_users",
     )
     if requesting_user and getattr(requesting_user, "is_authenticated", False):
         qs = qs.annotate(

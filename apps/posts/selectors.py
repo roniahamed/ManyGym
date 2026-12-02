@@ -162,6 +162,13 @@ def check_posts_age_restriction(gym: Gym, requesting_user=None) -> bool:
     return policy not in excluded
 
 
+def _is_in_post_audience(post: GymPost, user_id: uuid.UUID, social_ctx: Dict[str, object]) -> bool:
+    audience_map = social_ctx.get("_audience_user_ids_map")
+    if isinstance(audience_map, dict) and post.id in audience_map:
+        return user_id in audience_map[post.id]
+    return any(u.id == user_id for u in post.audience_users.all())
+
+
 def _can_view_single_post_with_context(
     post: GymPost,
     requesting_user: Optional[User],
@@ -206,12 +213,12 @@ def _can_view_single_post_with_context(
         if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
             if not is_follower or not is_authenticated:
                 return False
-            if not any(u.id == requesting_user.id for u in post.audience_users.all()):
+            if not _is_in_post_audience(post, requesting_user.id, social_ctx):
                 return False
         if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
             if not is_follower:
                 return False
-            if is_authenticated and any(u.id == requesting_user.id for u in post.audience_users.all()):
+            if is_authenticated and _is_in_post_audience(post, requesting_user.id, social_ctx):
                 return False
 
         profile = getattr(author, "profile", None)
@@ -253,12 +260,12 @@ def _can_view_single_post_with_context(
     if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
         if post.gym_id not in followed_gym_ids or not is_authenticated:
             return False
-        if not any(u.id == requesting_user.id for u in post.audience_users.all()):
+        if not _is_in_post_audience(post, requesting_user.id, social_ctx):
             return False
     if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
         if post.gym_id not in followed_gym_ids:
             return False
-        if is_authenticated and any(u.id == requesting_user.id for u in post.audience_users.all()):
+        if is_authenticated and _is_in_post_audience(post, requesting_user.id, social_ctx):
             return False
     if post.privacy in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY) and not is_connected:
         return False
@@ -478,10 +485,7 @@ def _build_base_posts_queryset(*, include_prefetches: bool = True) -> QuerySet[G
     if include_prefetches:
         qs = qs.prefetch_related(
             "media_attachments",
-            "audience_users",
             "source_post__media_attachments",
-            "source_post__audience_users",
-            "root_source_post__audience_users",
         ).annotate(media_count=Count("media_attachments", distinct=True))
     return qs
 
