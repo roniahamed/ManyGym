@@ -265,6 +265,8 @@ def create_story(
 
     now = timezone.now()
     expires_at = now + timedelta(hours=resolved_lifetime)
+    is_post_share = source_post is not None
+    root_source_post = (source_post.root_source_post or source_post) if source_post is not None else None
 
     if source_story_id is not None:
         from apps.notifications.services import send_notification
@@ -310,6 +312,8 @@ def create_story(
             user=user,
             gym=gym if owner_type == StoryOwnerTypeEnum.GYM else None,
             source_post=source_post,
+            root_source_post=root_source_post,
+            is_post_share=is_post_share,
             media_url=public_url,
             original_url=public_url,
             media_type=detected_type,
@@ -342,6 +346,8 @@ def create_story(
             user=user,
             gym=gym if owner_type == StoryOwnerTypeEnum.GYM else None,
             source_post=source_post,
+            root_source_post=root_source_post,
+            is_post_share=is_post_share,
             media_url=clean_url,
             original_url=clean_url,
             thumbnail_url=clean_thumb,
@@ -362,13 +368,8 @@ def create_story(
         inherited_media = None
         if source_post.media_attachments.exists():
             inherited_media = source_post.media_attachments.order_by("order_index", "created_at").first()
-        elif source_post.is_repost and source_post.source_post_id:
-            try:
-                root_post = validate_source_post_access(source_post.source_post_id, actor_user=user)
-                if root_post.media_attachments.exists():
-                    inherited_media = root_post.media_attachments.order_by("order_index", "created_at").first()
-            except (PermissionDeniedError, ResourceNotFoundError):
-                inherited_media = None
+        elif root_source_post is not None and root_source_post.media_attachments.exists():
+            inherited_media = root_source_post.media_attachments.order_by("order_index", "created_at").first()
 
         if inherited_media is None:
             raise DomainValidationError(
@@ -382,6 +383,8 @@ def create_story(
             user=user,
             gym=gym if owner_type == StoryOwnerTypeEnum.GYM else None,
             source_post=source_post,
+            root_source_post=root_source_post,
+            is_post_share=is_post_share,
             media_url=inherited_url,
             original_url=inherited_url,
             thumbnail_url=inherited_thumb,

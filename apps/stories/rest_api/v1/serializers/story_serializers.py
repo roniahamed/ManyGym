@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from apps.posts.models import GymPost
+from apps.posts.selectors import can_view_post_with_context, get_user_social_context
 from apps.stories.models import Story, StoryView, StoryReply
 from common.enums import (
     StoryOwnerTypeEnum,
@@ -227,7 +228,7 @@ class StorySerializer(serializers.ModelSerializer):
     gym_name = serializers.SerializerMethodField()
     gym_avatar_url = serializers.SerializerMethodField()
     source_post_id = serializers.UUIDField(read_only=True, allow_null=True)
-    source_post = StorySourcePostSummarySerializer(read_only=True, allow_null=True)
+    source_post = serializers.SerializerMethodField()
 
     media_url = AbsoluteMediaURLField(source="resolved_media_url", read_only=True)
     original_url = AbsoluteMediaURLField(read_only=True, allow_null=True)
@@ -302,6 +303,23 @@ class StorySerializer(serializers.ModelSerializer):
         if obj.gym:
             return _resolve_url(self.context.get("request"), obj.gym.profile_picture_url)
         return None
+
+    def get_source_post(self, obj):
+        if not obj.source_post_id or not obj.source_post:
+            return None
+        request = self.context.get("request")
+        requesting_user = getattr(request, "user", None) if request else None
+        if not request or not requesting_user or not getattr(requesting_user, "is_authenticated", False):
+            social_ctx = get_user_social_context(None)
+        else:
+            social_ctx = getattr(request, "_user_social_context", None)
+            if social_ctx is None:
+                social_ctx = get_user_social_context(requesting_user)
+                request._user_social_context = social_ctx
+        target_post = obj.root_source_post or obj.source_post
+        if not can_view_post_with_context(target_post, requesting_user, social_ctx):
+            return None
+        return StorySourcePostSummarySerializer(obj.source_post, context=self.context).data
 
     def get_has_viewed(self, obj) -> bool:
         return bool(getattr(obj, "has_viewed", False))

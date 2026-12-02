@@ -42,6 +42,14 @@ class GymPost(models.Model):
         related_name="reposts",
         help_text="Optional original post shared/reposted onto this profile feed.",
     )
+    root_source_post = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="root_reposts",
+        help_text="Root original post whose privacy governs visibility across repost chains.",
+    )
     is_repost = models.BooleanField(
         default=False,
         db_index=True,
@@ -53,6 +61,12 @@ class GymPost(models.Model):
         choices=PostPrivacyEnum.choices,
         default=PostPrivacyEnum.PUBLIC,
         db_index=True,
+    )
+    audience_users = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        related_name="selected_post_audiences",
+        blank=True,
+        help_text="Selected followers for 'only_followers' (included) or 'except_followers' (excluded) post privacy.",
     )
     reposts_count = models.PositiveIntegerField(default=0)
     comments_count = models.PositiveIntegerField(default=0)
@@ -90,6 +104,11 @@ class GymPost(models.Model):
                 name="post_user_no_members_only_privacy",
             ),
         ]
+
+    def save(self, *args, **kwargs):
+        if self.source_post_id and not self.root_source_post_id:
+            self.root_source_post_id = self.source_post.root_source_post_id or self.source_post_id
+        super().save(*args, **kwargs)
 
     def __str__(self):
         snippet = (self.content_text or ("Repost" if self.is_repost else "Media Post"))[:30]

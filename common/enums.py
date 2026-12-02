@@ -221,6 +221,8 @@ class RepostTargetEnum(models.TextChoices):
 class PostPrivacyEnum(models.TextChoices):
     PUBLIC = "public", "Public"
     FOLLOWERS = "followers", "Followers"
+    ONLY_FOLLOWERS = "only_followers", "Only Some People"
+    EXCEPT_FOLLOWERS = "except_followers", "Except Some People"
     MEMBERS_ONLY = "members_only", "Gym Members Only"
     GYM_MEMBERS_ONLY = "gym_members_only", "Gym Members Only"
     PRIVATE = "private", "Private"
@@ -229,12 +231,16 @@ class PostPrivacyEnum(models.TextChoices):
 USER_POST_PRIVACY_VALUES = (
     PostPrivacyEnum.PUBLIC,
     PostPrivacyEnum.FOLLOWERS,
+    PostPrivacyEnum.ONLY_FOLLOWERS,
+    PostPrivacyEnum.EXCEPT_FOLLOWERS,
     PostPrivacyEnum.PRIVATE,
 )
 
 GYM_POST_PRIVACY_VALUES = (
     PostPrivacyEnum.PUBLIC,
     PostPrivacyEnum.FOLLOWERS,
+    PostPrivacyEnum.ONLY_FOLLOWERS,
+    PostPrivacyEnum.EXCEPT_FOLLOWERS,
     PostPrivacyEnum.MEMBERS_ONLY,
     PostPrivacyEnum.GYM_MEMBERS_ONLY,
     PostPrivacyEnum.PRIVATE,

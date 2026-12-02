@@ -52,6 +52,19 @@ class Story(OptimizedMediaMixin, models.Model):
         related_name="stories",
         help_text="Optional original post shared into this story.",
     )
+    root_source_post = models.ForeignKey(
+        "posts.GymPost",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="root_stories",
+        help_text="Root original post whose privacy governs visibility when sharing a post into a Moment.",
+    )
+    is_post_share = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="True if this story was created by sharing a community post.",
+    )
 
     # Single media attachment (image or video)
     media_url = models.CharField(max_length=1000)
@@ -138,6 +151,10 @@ class Story(OptimizedMediaMixin, models.Model):
         ]
 
     def save(self, *args, **kwargs):
+        if self.source_post_id:
+            self.is_post_share = True
+            if not self.root_source_post_id:
+                self.root_source_post_id = self.source_post.root_source_post_id or self.source_post_id
         if not self.published_at:
             self.published_at = timezone.now()
         if not self.expires_at:

@@ -329,12 +329,12 @@ class TestRepostToProfileAndStory:
         shares = Notification.objects.filter(recipient=alice, notification_type="post_shared")
         assert list(shares.values_list("actor_id", flat=True)) == [bob.id]
 
-        # 3. GET /api/v1/posts/<id>/reposts/ returns visible reposts only
+        # 3. GET /api/v1/posts/<id>/reposts/ follows original post's privacy (public)
         res_list_carol = carol_client.get(f"/api/v1/posts/{alice_post.id}/reposts/")
         assert res_list_carol.status_code == status.HTTP_200_OK
         carol_repost_ids = [p["id"] for p in res_list_carol.data["results"]]
         assert res_repost.data["id"] in carol_repost_ids
-        assert res_self_repost.data["id"] not in carol_repost_ids  # followers-only hidden from Carol
+        assert res_self_repost.data["id"] in carol_repost_ids
 
         # 4. Also works via POST /api/v1/posts/ with source_post_id
         res_via_posts = bob_client.post(
@@ -352,13 +352,13 @@ class TestRepostToProfileAndStory:
         alice_post.refresh_from_db()
         assert alice_post.reposts_count == 2
 
-        # 6. Deleting original source post marks existing repost as source_post_unavailable=True
+        # 6. Deleting original source post hides existing reposts from feeds and detail views
         alice_client.delete(f"/api/v1/posts/{alice_post.id}/")
         repost_detail = carol_client.get(f"/api/v1/posts/{res_repost.data['id']}/")
-        assert repost_detail.status_code == status.HTTP_200_OK
-        assert repost_detail.data["is_repost"] is True
-        assert repost_detail.data["source_post"] is None
-        assert repost_detail.data["source_post_unavailable"] is True
+        assert repost_detail.status_code == status.HTTP_404_NOT_FOUND
+        assert res_repost.data["id"] not in [
+            p["id"] for p in carol_client.get(f"/api/v1/posts/?user_id={bob.id}").data["results"]
+        ]
 
     def test_gym_auto_context_post_repost_and_privacy(self, repost_env):
         alice = repost_env["alice"]
@@ -507,9 +507,9 @@ class TestRepostToProfileAndStory:
         assert res_gym_story.data["gym_id"] == str(gym.id)
         assert res_gym_story.data["privacy"] == StoryPrivacyEnum.MEMBERS_ONLY
 
-        # Member Alice can view gym members_only story; non-member Carol gets 403
+        # Original post was public, so sharing to gym story still follows original public privacy
         assert alice_client.get(f"/api/v1/stories/{res_gym_story.data['id']}/").status_code == status.HTTP_200_OK
-        assert carol_client.get(f"/api/v1/stories/{res_gym_story.data['id']}/").status_code == status.HTTP_403_FORBIDDEN
+        assert carol_client.get(f"/api/v1/stories/{res_gym_story.data['id']}/").status_code == status.HTTP_200_OK
 
         # 4. Reposting a repost onto Story inherits the root post's media
         bob_profile_repost = bob_client.post(
@@ -562,9 +562,9 @@ class TestRepostSecurityAndPerformance:
         )
         assert res_own_priv.status_code == status.HTTP_201_CREATED
 
-        # 2. Nested source_post masking (anti-IDOR leak):
+        # 2. Strict original privacy enforcement (anti-IDOR leak):
         # Gym creates a members_only post. Member Alice reposts it publicly on her profile.
-        # Stranger Carol views Alice's repost -> Carol MUST NOT see the restricted members_only source_post!
+        # Stranger Carol views Alice's repost -> entire repost is hidden from Carol (403 on detail, absent from feed)!
         gym_secret = create_post(
             gym=gym,
             author_user=gym_owner,
@@ -580,10 +580,11 @@ class TestRepostSecurityAndPerformance:
         repost_id = res_alice_share.data["id"]
 
         res_carol_view = carol_client.get(f"/api/v1/posts/{repost_id}/")
-        assert res_carol_view.status_code == status.HTTP_200_OK
-        assert res_carol_view.data["content_text"] == "Check our gym update"
-        assert res_carol_view.data["source_post"] is None
-        assert res_carol_view.data["source_post_unavailable"] is True
+        assert res_carol_view.status_code == status.HTTP_403_FORBIDDEN
+        assert repost_id not in [p["id"] for p in carol_client.get(f"/api/v1/posts/?user_id={alice.id}").data["results"]]
+        assert repost_id not in [p["id"] for p in carol_client.get("/api/v1/posts/").data["results"]]
+        # Member Alice and gym owner can still view the repost
+        assert alice_client.get(f"/api/v1/posts/{repost_id}/").status_code == status.HTTP_200_OK
 
         # 3. Blocked user cannot repost
         UserBlockedUser.objects.create(blocker=alice, blocked_user=bob)
@@ -662,5 +663,258 @@ class TestRepostSecurityAndPerformance:
             assert len(res.data["results"]) == 10
 
         # Constant O(1) queries (social context + count + paginated posts + prefetches)
-        assert len(ctx.captured_queries) <= 16
+        assert len(ctx.captured_queries) <= 18
+
+
+@pytest.mark.django_db
+class TestSharePrivacyFollowingOriginalOwner:
+    def test_post_only_some_people_and_except_some_people_audience_selection(self, repost_env):
+        alice = repost_env["alice"]
+        bob = repost_env["bob"]
+        carol = repost_env["carol"]
+        gym = repost_env["gym"]
+        alice_client = repost_env["alice_client"]
+        bob_client = repost_env["bob_client"]
+        carol_client = repost_env["carol_client"]
+        gym_client = repost_env["gym_client"]
+
+        dave = User.objects.create_user(email="dave_aud@manygym.com", password="pass", first_name="Dave", last_name="D", is_active=True)
+        eve = User.objects.create_user(email="eve_aud@manygym.com", password="pass", first_name="Eve", last_name="E", is_active=True)
+        for u in (dave, eve):
+            UserProfile.objects.create(user=u)
+            UserFollow.objects.create(follower=u, followed_user=alice)
+            GymFollow.objects.create(user=u, gym=gym)
+        UserFollow.objects.create(follower=carol, followed_user=alice)  # carol follows alice, but won't be selected
+        dave_client = _auth_client(dave)
+        eve_client = _auth_client(eve)
+
+        # Validation: non-follower rejected, and follower_ids rejected on public privacy
+        stranger = User.objects.create_user(email="stranger_aud@manygym.com", password="pass", is_active=True)
+        assert alice_client.post(
+            "/api/v1/posts/",
+            {"content_text": "Bad", "privacy": "only_followers", "follower_ids": [str(stranger.id)]},
+            format="json",
+        ).status_code == status.HTTP_400_BAD_REQUEST
+        assert alice_client.post(
+            "/api/v1/posts/",
+            {"content_text": "Bad", "privacy": "public", "follower_ids": [str(bob.id)]},
+            format="json",
+        ).status_code == status.HTTP_400_BAD_REQUEST
+
+        # 1. Personal user post with 'only_followers' (alias 'only_some_people')
+        res_only = alice_client.post(
+            "/api/v1/posts/",
+            {
+                "content_text": "Only Bob and Dave",
+                "privacy": "only_some_people",
+                "follower_ids": [str(bob.id), str(dave.id)],
+            },
+            format="json",
+        )
+        assert res_only.status_code == status.HTTP_201_CREATED
+        assert res_only.data["privacy"] == PostPrivacyEnum.ONLY_FOLLOWERS
+        assert set(res_only.data["follower_ids"]) == {str(bob.id), str(dave.id)}
+        post_id = res_only.data["id"]
+
+        # Owner, Bob, and Dave see it; Carol (follower not in list) and Eve (follower not in list) get 403
+        bob_detail = bob_client.get(f"/api/v1/posts/{post_id}/")
+        assert bob_detail.status_code == status.HTTP_200_OK
+        assert bob_detail.data["follower_ids"] == []  # No audience list leak to non-owner
+        assert dave_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_200_OK
+        assert carol_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert eve_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert post_id not in [p["id"] for p in carol_client.get("/api/v1/posts/").data["results"]]
+
+        # 2. Update to 'except_followers' (alias 'except_some_people') excluding Carol
+        res_patch = alice_client.patch(
+            f"/api/v1/posts/{post_id}/",
+            {"privacy": "except_some_people", "follower_ids": [str(carol.id)]},
+            format="json",
+        )
+        assert res_patch.status_code == status.HTTP_200_OK
+        assert res_patch.data["privacy"] == PostPrivacyEnum.EXCEPT_FOLLOWERS
+        assert res_patch.data["follower_ids"] == [str(carol.id)]
+
+        assert bob_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_200_OK
+        assert eve_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_200_OK
+        assert carol_client.get(f"/api/v1/posts/{post_id}/").status_code == status.HTTP_403_FORBIDDEN
+
+        # 3. Gym post with 'only_followers'
+        GymFollow.objects.get_or_create(user=bob, gym=gym)
+        res_gym_only = gym_client.post(
+            "/api/v1/posts/",
+            {
+                "content_text": "Gym VIP followers",
+                "privacy": "only_followers",
+                "follower_ids": [str(bob.id)],
+            },
+            format="json",
+        )
+        assert res_gym_only.status_code == status.HTTP_201_CREATED
+        gid = res_gym_only.data["id"]
+        assert bob_client.get(f"/api/v1/posts/{gid}/").status_code == status.HTTP_200_OK
+        assert bob_client.get(f"/api/v1/posts/{gid}/?gym_id={gym.id}").status_code == status.HTTP_200_OK
+        assert dave_client.get(f"/api/v1/posts/{gid}/").status_code == status.HTTP_403_FORBIDDEN
+        assert dave_client.get(f"/api/v1/posts/{gid}/?gym_id={gym.id}").status_code == status.HTTP_403_FORBIDDEN
+        assert gid not in [p["id"] for p in dave_client.get(f"/api/v1/posts/?gym_id={gym.id}").data["results"]]
+
+    def test_shared_post_strictly_follows_original_privacy_even_when_sharer_sets_public(self, repost_env):
+        owner = repost_env["alice"]
+        owner_client = repost_env["alice_client"]
+        anon_client = repost_env["anon_client"]
+
+        mr_x = User.objects.create_user(email="mrx@manygym.com", password="pass", first_name="Mr", last_name="X", is_active=True)
+        mrs_y = User.objects.create_user(email="mrsy@manygym.com", password="pass", first_name="Mrs", last_name="Y", is_active=True)
+        mr_z = User.objects.create_user(email="mrz@manygym.com", password="pass", first_name="Mr", last_name="Z", is_active=True)
+        mr_q = User.objects.create_user(email="mrq@manygym.com", password="pass", first_name="Mr", last_name="Q", is_active=True)
+        stranger_w = User.objects.create_user(email="strangerw@manygym.com", password="pass", first_name="Stranger", last_name="W", is_active=True)
+        for u in (mr_x, mrs_y, mr_z, mr_q, stranger_w):
+            UserProfile.objects.create(user=u)
+
+        # Mr. X, Mrs. Y, Mr. Z, and Mr. Q follow Owner; Stranger W follows Mr. Z (NOT Owner).
+        # Note: Mr. X does NOT follow Mr. Z!
+        for follower in (mr_x, mrs_y, mr_z, mr_q):
+            UserFollow.objects.create(follower=follower, followed_user=owner)
+        UserFollow.objects.create(follower=stranger_w, followed_user=mr_z)
+        UserFollow.objects.create(follower=mr_q, followed_user=mr_z)
+
+        x_client = _auth_client(mr_x)
+        y_client = _auth_client(mrs_y)
+        z_client = _auth_client(mr_z)
+        q_client = _auth_client(mr_q)
+        w_client = _auth_client(stranger_w)
+
+        # Owner creates "My Post" with Privacy: Only some people (Mr. X, Mrs. Y, Mr. Z)
+        img = _make_image("orig_secret.jpg")
+        res_orig = owner_client.post(
+            "/api/v1/posts/",
+            {
+                "content_text": "Exclusive workout plan",
+                "privacy": "only_followers",
+                "follower_ids": [str(mr_x.id), str(mrs_y.id), str(mr_z.id)],
+                "media_items": [],
+            },
+            format="json",
+        )
+        assert res_orig.status_code == status.HTTP_201_CREATED
+        orig_id = res_orig.data["id"]
+
+        # Mr. Q (not in selected list) and Stranger W cannot share Owner's post
+        assert q_client.post(f"/api/v1/posts/{orig_id}/repost/", {"target": "profile", "privacy": "public"}, format="json").status_code == status.HTTP_403_FORBIDDEN
+        assert w_client.post(f"/api/v1/posts/{orig_id}/repost/", {"target": "profile", "privacy": "public"}, format="json").status_code == status.HTTP_403_FORBIDDEN
+
+        # Mr. Z shares Owner's post and sets privacy to Public ("Mr. Z won't know")
+        res_z_share = z_client.post(
+            f"/api/v1/posts/{orig_id}/repost/",
+            {"target": "profile", "privacy": "public", "content_text": "Check this out!"},
+            format="json",
+        )
+        assert res_z_share.status_code == status.HTTP_201_CREATED
+        assert res_z_share.data["privacy"] == "public"
+        z_share_id = res_z_share.data["id"]
+
+        # Allowed viewers (Owner, Mr. X even without following Mr. Z, Mrs. Y, Mr. Z) can view Mr. Z's share
+        for allowed_client in (owner_client, x_client, y_client, z_client):
+            assert allowed_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_200_OK
+            assert z_share_id in [p["id"] for p in allowed_client.get(f"/api/v1/posts/?user_id={mr_z.id}").data["results"]]
+            assert z_share_id in [p["id"] for p in allowed_client.get("/api/v1/posts/").data["results"]]
+            assert z_share_id in [p["id"] for p in allowed_client.get(f"/api/v1/posts/{orig_id}/reposts/").data["results"]]
+            assert z_share_id in [p["id"] for p in allowed_client.get("/api/v1/search/?q=Check&type=posts").data["results"]]
+
+        # Disallowed viewers (Mr. Q, Stranger W, anonymous guest) CANNOT see Mr. Z's share anywhere
+        for denied_client in (q_client, w_client):
+            assert denied_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_403_FORBIDDEN
+            assert z_share_id not in [p["id"] for p in denied_client.get(f"/api/v1/posts/?user_id={mr_z.id}").data["results"]]
+            assert z_share_id not in [p["id"] for p in denied_client.get("/api/v1/posts/").data["results"]]
+            assert z_share_id not in [p["id"] for p in denied_client.get("/api/v1/posts/?feed_type=public").data["results"]]
+            assert z_share_id not in [p["id"] for p in denied_client.get("/api/v1/search/?q=Check&type=posts").data["results"]]
+            assert denied_client.post(f"/api/v1/posts/{z_share_id}/comments/", {"comment_text": "Hi"}, format="json").status_code == status.HTTP_403_FORBIDDEN
+        assert anon_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert z_share_id not in [p["id"] for p in anon_client.get(f"/api/v1/posts/?user_id={mr_z.id}").data["results"]]
+
+        # Re-share chain: Mrs. Y reposts Mr. Z's repost as Public -> still follows Owner's original privacy
+        res_y_chain = y_client.post(
+            f"/api/v1/posts/{z_share_id}/repost/",
+            {"target": "profile", "privacy": "public", "content_text": "Chain share"},
+            format="json",
+        )
+        assert res_y_chain.status_code == status.HTTP_201_CREATED
+        y_chain_id = res_y_chain.data["id"]
+        assert x_client.get(f"/api/v1/posts/{y_chain_id}/").status_code == status.HTTP_200_OK
+        assert q_client.get(f"/api/v1/posts/{y_chain_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert w_client.get(f"/api/v1/posts/{y_chain_id}/").status_code == status.HTTP_403_FORBIDDEN
+
+        # Dynamic update: Owner removes Mrs. Y from allowed followers -> Mrs. Y immediately loses access to Mr. Z's share
+        assert owner_client.patch(
+            f"/api/v1/posts/{orig_id}/",
+            {"follower_ids": [str(mr_x.id), str(mr_z.id)]},
+            format="json",
+        ).status_code == status.HTTP_200_OK
+        assert y_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert x_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_200_OK
+
+        # Dynamic update: Owner sets original post to Private -> even Mr. X and Mr. Z lose access on detail/feed
+        assert owner_client.patch(
+            f"/api/v1/posts/{orig_id}/",
+            {"privacy": "private"},
+            format="json",
+        ).status_code == status.HTTP_200_OK
+        assert x_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert z_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_403_FORBIDDEN
+        assert owner_client.get(f"/api/v1/posts/{z_share_id}/").status_code == status.HTTP_200_OK
+
+        # Also test Post -> Moment share when original post has media and 'only_followers' privacy
+        assert owner_client.patch(
+            f"/api/v1/posts/{orig_id}/",
+            {"privacy": "only_followers", "follower_ids": [str(mr_x.id), str(mrs_y.id), str(mr_z.id)]},
+            format="json",
+        ).status_code == status.HTTP_200_OK
+        media_post = create_post(
+            author_user=owner,
+            owner_type=PostOwnerTypeEnum.USER,
+            content_text="Secret photo post",
+            privacy=PostPrivacyEnum.ONLY_FOLLOWERS,
+            media_files=[img],
+            follower_ids=[mr_x.id, mrs_y.id, mr_z.id],
+        )
+        # Even if Mr. Z configured MomentAudience to except Mr. X, Post-to-Moment strictly uses original post's privacy!
+        assert z_client.put(
+            "/api/v1/moments/audience/",
+            {"mode": "except_followers", "follower_ids": []},
+            format="json",
+        ).status_code == status.HTTP_200_OK
+
+        res_moment = z_client.post(
+            f"/api/v1/posts/{media_post.id}/repost/",
+            {"target": "moment", "privacy": "public", "caption": "Shared moment"},
+            format="json",
+        )
+        assert res_moment.status_code == status.HTTP_201_CREATED
+        assert res_moment.data["privacy"] == "public"
+        moment_id = res_moment.data["id"]
+
+        for allowed_client in (owner_client, x_client, y_client, z_client):
+            assert allowed_client.get(f"/api/v1/moments/{moment_id}/").status_code == status.HTTP_200_OK
+            assert moment_id in [m["id"] for m in allowed_client.get(f"/api/v1/moments/containers/{mr_z.id}/").data["moments"]]
+            assert moment_id in [
+                s["id"]
+                for b in allowed_client.get("/api/v1/moments/tray/").data
+                for s in b["stories"]
+            ]
+
+        for denied_client in (q_client, w_client):
+            assert denied_client.get(f"/api/v1/moments/{moment_id}/").status_code == status.HTTP_403_FORBIDDEN
+            assert moment_id not in [m["id"] for m in denied_client.get(f"/api/v1/moments/containers/{mr_z.id}/").data["moments"]]
+            assert moment_id not in [
+                s["id"]
+                for b in denied_client.get("/api/v1/moments/tray/").data
+                for s in b["stories"]
+            ]
+        assert anon_client.get(f"/api/v1/moments/{moment_id}/").status_code == status.HTTP_403_FORBIDDEN
+
+        # Deleting the original media post must NOT expose Mr. Z's Moment as standalone public
+        owner_client.delete(f"/api/v1/posts/{media_post.id}/")
+        assert w_client.get(f"/api/v1/moments/{moment_id}/").status_code == status.HTTP_404_NOT_FOUND
+        assert moment_id not in [m["id"] for m in w_client.get(f"/api/v1/moments/containers/{mr_z.id}/").data["moments"]]
+
 

@@ -133,6 +133,7 @@ def list_post_comments(
         post_id=post_id,
         requesting_user=requesting_user,
         for_management=False,
+        include_prefetches=False,
     )
     if social_ctx is None:
         social_ctx = get_user_social_context(requesting_user)
@@ -173,6 +174,7 @@ def get_comment_detail(
         post_id=comment.source_post_id,
         requesting_user=requesting_user,
         for_management=False,
+        include_prefetches=False,
     )
 
     is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))

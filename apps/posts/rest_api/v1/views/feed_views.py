@@ -208,6 +208,7 @@ class GymFeedView(APIView):
             media_files=media_files,
             media_items=data.get("media_items"),
             source_post_id=source_post_id,
+            follower_ids=data.get("follower_ids"),
         )
 
         loaded_post = get_post_detail_by_id(post_id=post.id, requesting_user=request.user, for_management=True)
@@ -337,6 +338,7 @@ class PostRepostView(APIView):
             thumbnail_url=data.get("thumbnail_url"),
             file_size_bytes=data.get("file_size_bytes", 0),
             duration_seconds=data.get("duration_seconds"),
+            follower_ids=data.get("follower_ids"),
         )
 
         if result["target"] in (RepostTargetEnum.STORY, RepostTargetEnum.MOMENT):
@@ -466,6 +468,7 @@ class GymPostDetailView(APIView):
             content_text=data.get("content_text"),
             privacy=data.get("privacy"),
             media_order=data.get("media_order"),
+            follower_ids=data.get("follower_ids") if "follower_ids" in data else None,
         )
 
         loaded_post = get_post_detail_by_id(post_id=post.id, requesting_user=request.user, for_management=True)

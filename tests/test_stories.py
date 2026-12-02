@@ -1069,3 +1069,73 @@ def test_gym_profile_container_audience_and_collaborations(story_users):
                                  "recipient_id": str(gym.pk)}, format="json").status_code == 201
     assert {row["sender_type"] for row in manager.get(invites).json()} == {"gym", "user"}
     assert personal.get(invites).json() == []
+
+
+@pytest.mark.django_db
+def test_post_to_moment_share_enforces_original_post_privacy_while_moment_share_stays_public_only(story_users):
+    from types import SimpleNamespace
+    from rest_framework.test import APIRequestFactory
+    from apps.messaging.rest_api.v1.serializers import EncryptedMessageSerializer
+    from apps.users.models import UserFollow
+    from common.enums import PostOwnerTypeEnum
+
+    alice, bob, carol = (story_users[k] for k in ("alice", "bob", "carol"))
+    UserFollow.objects.create(follower=bob, followed_user=alice)
+    UserFollow.objects.create(follower=carol, followed_user=alice)
+
+    # 1. Non-public Moment (MomentAudience only_followers) still cannot be shared via source_story_id
+    alice_client = _auth_client(alice)
+    bob_client = _auth_client(bob)
+    carol_client = _auth_client(carol)
+    assert alice_client.put(
+        "/api/v1/moments/audience/",
+        {"mode": "only_followers", "follower_ids": [str(bob.pk)]},
+        format="json",
+    ).status_code == 200
+    restricted_moment = alice_client.post(
+        "/api/v1/moments/",
+        {"media_url": "https://cdn.example.com/private_moment.jpg"},
+        format="json",
+    )
+    assert restricted_moment.status_code == 201
+    assert bob_client.post(
+        "/api/v1/moments/",
+        {"source_story_id": restricted_moment.data["id"]},
+        format="json",
+    ).status_code == 404
+
+    # 2. Post-to-Moment share strictly follows original post's privacy (only_followers=[bob])
+    post = create_post(
+        author_user=alice,
+        owner_type=PostOwnerTypeEnum.USER,
+        content_text="Bob-only post",
+        privacy=PostPrivacyEnum.ONLY_FOLLOWERS,
+        media_files=[_make_image("bob_only.png", fmt="PNG")],
+        follower_ids=[bob.id],
+    )
+    shared = bob_client.post(
+        "/api/v1/moments/",
+        {"source_post_id": str(post.id), "privacy": "public", "caption": "Publicly shared"},
+        format="json",
+    )
+    assert shared.status_code == 201
+    assert shared.data["privacy"] == "public"
+    mid = shared.data["id"]
+    link = f"/api/v1/moments/containers/{bob.pk}/{mid}/"
+
+    assert alice_client.get(f"/api/v1/moments/{mid}/").status_code == 200
+    assert bob_client.get(f"/api/v1/moments/{mid}/").status_code == 200
+    assert carol_client.get(f"/api/v1/moments/{mid}/").status_code == 403
+    assert carol_client.post(f"/api/v1/moments/{mid}/reply/", {"message": "Hey"}, format="json").status_code == 403
+    assert mid not in [m["id"] for m in carol_client.get(f"/api/v1/moments/containers/{bob.pk}/").data["moments"]]
+
+    req = APIRequestFactory().get("/")
+    req.user = carol
+    preview = EncryptedMessageSerializer(context={"request": req}).get_moment_preview(
+        SimpleNamespace(is_encrypted=False, plaintext=f"http://testserver{link}")
+    )
+    assert preview is None
+    req.user = alice
+    assert EncryptedMessageSerializer(context={"request": req}).get_moment_preview(
+        SimpleNamespace(is_encrypted=False, plaintext=f"http://testserver{link}")
+    ) is not None

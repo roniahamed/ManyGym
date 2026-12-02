@@ -157,6 +157,26 @@ class _PostAuthorMixin:
             return len(obj.media_attachments.all())
         return obj.media_attachments.count()
 
+    def get_follower_ids(self, obj) -> list[str]:
+        if obj.privacy not in (PostPrivacyEnum.ONLY_FOLLOWERS, PostPrivacyEnum.EXCEPT_FOLLOWERS):
+            return []
+        request = self.context.get("request")
+        requesting_user = getattr(request, "user", None) if request else None
+        if not requesting_user or not getattr(requesting_user, "is_authenticated", False):
+            return []
+        is_owner_or_staff = bool(requesting_user.is_superuser)
+        if not is_owner_or_staff:
+            if obj.owner_type == PostOwnerTypeEnum.USER or not obj.gym_id:
+                is_owner_or_staff = obj.author_user_id == requesting_user.id
+            else:
+                staff_or_owned = self.context.get("staff_or_owned_gym_ids")
+                if staff_or_owned is None:
+                    staff_or_owned = self._get_social_context().get("staff_or_owned_gym_ids", set())
+                is_owner_or_staff = obj.gym_id in staff_or_owned
+        if not is_owner_or_staff:
+            return []
+        return [str(u.id) for u in obj.audience_users.all()]
+
 
 class SourcePostSummarySerializer(_PostAuthorMixin, serializers.ModelSerializer):
     owner_type = serializers.CharField(read_only=True)
@@ -170,6 +190,7 @@ class SourcePostSummarySerializer(_PostAuthorMixin, serializers.ModelSerializer)
     media_attachments = GymPostMediaSerializer(many=True, read_only=True)
     is_repost = serializers.BooleanField(read_only=True)
     source_post_id = serializers.UUIDField(read_only=True, allow_null=True)
+    follower_ids = serializers.SerializerMethodField()
 
     class Meta:
         model = GymPost
@@ -184,6 +205,7 @@ class SourcePostSummarySerializer(_PostAuthorMixin, serializers.ModelSerializer)
             "author_avatar_url",
             "content_text",
             "privacy",
+            "follower_ids",
             "is_repost",
             "source_post_id",
             "reposts_count",
@@ -214,6 +236,7 @@ class GymPostListSerializer(_PostAuthorMixin, serializers.ModelSerializer):
     is_following_gym = serializers.SerializerMethodField()
     is_following_author = serializers.SerializerMethodField()
     is_connected_gym = serializers.SerializerMethodField()
+    follower_ids = serializers.SerializerMethodField()
 
     class Meta:
         model = GymPost
@@ -228,6 +251,7 @@ class GymPostListSerializer(_PostAuthorMixin, serializers.ModelSerializer):
             "author_avatar_url",
             "content_text",
             "privacy",
+            "follower_ids",
             "is_repost",
             "source_post_id",
             "source_post",
@@ -311,7 +335,13 @@ class GymPostCreateSerializer(serializers.Serializer):
         allow_blank=True,
         allow_null=True,
         default=PostPrivacyEnum.PUBLIC,
-        help_text="Public users: public, followers, private. Gyms: public, followers, members_only, private.",
+        help_text="Public users: public, followers, only_followers, except_followers, private. Gyms: public, followers, only_followers, except_followers, members_only, private.",
+    )
+    follower_ids = serializers.ListField(
+        child=StrictUUIDField(),
+        required=False,
+        default=list,
+        help_text="Optional follower user UUIDs when privacy is 'only_followers' or 'except_followers'.",
     )
     source_post_id = StrictUUIDField(
         required=False,
@@ -382,7 +412,13 @@ class RepostCreateSerializer(serializers.Serializer):
         allow_blank=True,
         allow_null=True,
         default=PostPrivacyEnum.PUBLIC,
-        help_text="Public users: public, followers, private. Gyms: public, followers, members_only, private.",
+        help_text="Public users: public, followers, only_followers, except_followers, private. Gyms: public, followers, only_followers, except_followers, members_only, private.",
+    )
+    follower_ids = serializers.ListField(
+        child=StrictUUIDField(),
+        required=False,
+        default=list,
+        help_text="Optional follower user UUIDs when privacy is 'only_followers' or 'except_followers'.",
     )
     content_text = StrictCharField(
         required=False,
@@ -426,6 +462,7 @@ class RepostCreateSerializer(serializers.Serializer):
 class GymPostUpdateSerializer(serializers.Serializer):
     content_text = StrictCharField(required=False, allow_blank=True, allow_null=True)
     privacy = StrictCharField(required=False, allow_null=False)
+    follower_ids = serializers.ListField(child=StrictUUIDField(), required=False)
     media_order = MediaOrderItemSerializer(many=True, required=False)
 
 

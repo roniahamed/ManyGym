@@ -7,9 +7,12 @@ from apps.access_control.models import GymStaffAssignment
 from apps.gyms.models import Gym, GymBlockedUser, GymFollow, GymSetting
 from apps.members.models import Member
 from apps.posts.selectors import (
+    build_post_visibility_q,
     check_posts_age_restriction,
     get_excluded_age_policy_codes,
+    get_post_detail_by_id,
     get_user_age,
+    get_user_social_context,
 )
 from apps.stories.models import Story, StoryView, StoryReply
 from apps.stories.permissions import (
@@ -20,6 +23,7 @@ from apps.users.models import User, UserBlockedUser, UserFollow
 from common.enums import (
     FeedTypeEnum,
     PostOwnerTypeEnum,
+    PostPrivacyEnum,
     StaffStatus,
     StoryOwnerTypeEnum,
     StoryPrivacyEnum,
@@ -98,7 +102,19 @@ def _build_base_stories_queryset(requesting_user: Optional[User] = None) -> Quer
         "gym__settings",
         "source_post",
         "source_post__gym",
+        "source_post__gym__settings",
         "source_post__author_user",
+        "source_post__author_user__profile",
+        "source_post__author_user__settings",
+        "root_source_post",
+        "root_source_post__gym",
+        "root_source_post__gym__settings",
+        "root_source_post__author_user",
+        "root_source_post__author_user__profile",
+        "root_source_post__author_user__settings",
+    ).prefetch_related(
+        "source_post__audience_users",
+        "root_source_post__audience_users",
     )
     if requesting_user and getattr(requesting_user, "is_authenticated", False):
         qs = qs.annotate(
@@ -162,11 +178,17 @@ def _apply_optional_story_filters(
         cleaned_priv = privacy.strip().lower().replace(" ", "_")
         if cleaned_priv == "gym_members_only":
             cleaned_priv = StoryPrivacyEnum.MEMBERS_ONLY
-        if cleaned_priv not in StoryPrivacyEnum.values:
+        if cleaned_priv not in StoryPrivacyEnum.values and cleaned_priv not in (
+            PostPrivacyEnum.ONLY_FOLLOWERS,
+            PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        ):
             raise DomainValidationError(
                 f"Invalid privacy filter '{privacy}'. Choices: {StoryPrivacyEnum.values}."
             )
-        qs = qs.filter(privacy=cleaned_priv)
+        qs = qs.filter(
+            (Q(is_post_share=False) & Q(privacy=cleaned_priv))
+            | (Q(is_post_share=True) & Q(root_source_post__privacy=cleaned_priv))
+        )
 
     return qs
 
@@ -216,7 +238,11 @@ def list_active_stories(
         .exclude(gym__settings__is_deleted=True)
     )
 
-    qs = qs.filter(Q(owner_type=StoryOwnerTypeEnum.GYM) | moment_audience_filter(requesting_user))
+    qs = qs.filter(
+        Q(is_post_share=True)
+        | Q(owner_type=StoryOwnerTypeEnum.GYM)
+        | moment_audience_filter(requesting_user)
+    )
     canonical_feed_type = normalize_feed_type(feed_type)
 
     user_not_private_q = Q(user__profile__isnull=True) | Q(user__profile__is_private=False)
@@ -229,7 +255,8 @@ def list_active_stories(
         if canonical_feed_type in (FeedTypeEnum.FOLLOWED, FeedTypeEnum.CONNECTED):
             return Story.objects.none()
 
-        excluded_policies = get_excluded_age_policy_codes(None)
+        guest_ctx = get_user_social_context(None)
+        excluded_policies = list(guest_ctx["excluded_age_policies"])
         user_public_q = (
             Q(owner_type=StoryOwnerTypeEnum.USER)
             & Q(privacy=StoryPrivacyEnum.PUBLIC)
@@ -241,7 +268,20 @@ def list_active_stories(
             & gym_active_filter
             & (Q(gym__settings__isnull=True) | ~Q(gym__settings__posts_age_restriction__in=excluded_policies))
         )
-        qs = qs.filter(user_public_q | (gym_public_q & moment_audience_filter(requesting_user, gym=True)))
+        sharer_gym_guest_ok_q = Q(owner_type=StoryOwnerTypeEnum.USER) | (
+            Q(owner_type=StoryOwnerTypeEnum.GYM)
+            & gym_active_filter
+            & (Q(gym__settings__isnull=True) | ~Q(gym__settings__posts_age_restriction__in=excluded_policies))
+        )
+        direct_guest_q = Q(is_post_share=False) & (
+            user_public_q | (gym_public_q & moment_audience_filter(requesting_user, gym=True))
+        )
+        post_share_guest_q = (
+            Q(is_post_share=True, root_source_post__isnull=False)
+            & sharer_gym_guest_ok_q
+            & build_post_visibility_q(None, guest_ctx, prefix="root_source_post__")
+        )
+        qs = qs.filter(direct_guest_q | post_share_guest_q)
         qs = _apply_optional_story_filters(
             qs,
             owner_type=owner_type,
@@ -249,20 +289,23 @@ def list_active_stories(
             gym_id=gym_id,
             privacy=privacy,
         )
-        return qs.order_by("-published_at")
+        return qs.distinct().order_by("-published_at")
 
     preferences = requesting_user.mute_preferences
     qs = qs.exclude(owner_type=StoryOwnerTypeEnum.USER, user_id__in=preferences.filter(moments=True).values("target_id"))
     qs = qs.exclude(source_post__owner_type=PostOwnerTypeEnum.USER,
                     source_post__author_user_id__in=preferences.filter(posts=True).values("target_id"))
-    social_ctx = _get_story_social_context(requesting_user)
+    qs = qs.exclude(root_source_post__owner_type=PostOwnerTypeEnum.USER,
+                    root_source_post__author_user_id__in=preferences.filter(posts=True).values("target_id"))
+    social_ctx = get_user_social_context(requesting_user)
     staff_or_owned_gym_ids = social_ctx["staff_or_owned_gym_ids"]
-    member_gym_ids = social_ctx["member_gym_ids"]
-    connected_gym_ids = staff_or_owned_gym_ids | member_gym_ids
+    connected_gym_ids = social_ctx["connected_gym_ids"]
+    member_gym_ids = connected_gym_ids - staff_or_owned_gym_ids
     followed_gym_ids = social_ctx["followed_gym_ids"]
     followed_user_ids = social_ctx["followed_user_ids"]
     blocked_gym_ids = social_ctx["blocked_gym_ids"]
     blocked_user_ids = social_ctx["blocked_user_ids"]
+    restricted_policies = list(social_ctx["excluded_age_policies"])
 
     if blocked_user_ids:
         qs = qs.exclude(owner_type=StoryOwnerTypeEnum.USER, user_id__in=blocked_user_ids)
@@ -274,15 +317,12 @@ def list_active_stories(
         )
 
     # Enforce gym age restrictions (owners, superusers, active staff are exempt)
-    if not requesting_user.is_superuser:
-        user_age = get_user_age(requesting_user)
-        restricted_policies = get_excluded_age_policy_codes(user_age)
-        if restricted_policies:
-            qs = qs.exclude(
-                Q(owner_type=StoryOwnerTypeEnum.GYM)
-                & Q(gym__settings__posts_age_restriction__in=restricted_policies)
-                & ~Q(gym_id__in=staff_or_owned_gym_ids)
-            )
+    if not requesting_user.is_superuser and restricted_policies:
+        qs = qs.exclude(
+            Q(owner_type=StoryOwnerTypeEnum.GYM)
+            & Q(gym__settings__posts_age_restriction__in=restricted_policies)
+            & ~Q(gym_id__in=staff_or_owned_gym_ids)
+        )
 
     # User story visibility
     user_own_q = Q(owner_type=StoryOwnerTypeEnum.USER, user=requesting_user)
@@ -311,13 +351,24 @@ def list_active_stories(
         & gym_published_q
     )
 
-    all_visible_q = (
+    sharer_gym_ok_q = (
+        Q(owner_type=StoryOwnerTypeEnum.USER)
+        | Q(gym_id__in=staff_or_owned_gym_ids)
+        | (gym_published_q & (gym_active_filter | Q(gym_id__in=connected_gym_ids)))
+    )
+    direct_visible_q = Q(is_post_share=False) & (
         user_own_q
         | user_public_q
         | user_followers_q
         | gym_staff_q
         | ((gym_public_q | gym_followers_q | gym_members_q) & moment_audience_filter(requesting_user, gym=True))
     )
+    post_share_visible_q = (
+        Q(is_post_share=True, root_source_post__isnull=False)
+        & sharer_gym_ok_q
+        & build_post_visibility_q(requesting_user, social_ctx, prefix="root_source_post__")
+    )
+    all_visible_q = direct_visible_q | post_share_visible_q
 
     if canonical_feed_type == FeedTypeEnum.FOLLOWED:
         followed_q = (
@@ -328,7 +379,11 @@ def list_active_stories(
     elif canonical_feed_type == FeedTypeEnum.CONNECTED:
         qs = qs.filter(all_visible_q & Q(owner_type=StoryOwnerTypeEnum.GYM, gym_id__in=connected_gym_ids))
     elif canonical_feed_type == FeedTypeEnum.PUBLIC:
-        qs = qs.filter(all_visible_q & Q(privacy=StoryPrivacyEnum.PUBLIC))
+        public_effective_q = (
+            Q(is_post_share=False, privacy=StoryPrivacyEnum.PUBLIC)
+            | Q(is_post_share=True, root_source_post__privacy=PostPrivacyEnum.PUBLIC)
+        )
+        qs = qs.filter(all_visible_q & public_effective_q)
     else:
         qs = qs.filter(all_visible_q)
 
@@ -465,6 +520,7 @@ def get_story_detail(
         return story
 
     is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))
+    is_post_share = bool(story.is_post_share or story.source_post_id is not None)
 
     if story.owner_type == StoryOwnerTypeEnum.USER:
         is_owner = is_authenticated and (requesting_user.id == story.user_id or requesting_user.is_superuser)
@@ -477,16 +533,23 @@ def get_story_detail(
         if (story.is_expired or story.is_archived) and not is_owner:
             raise ResourceNotFoundError("Story not found or has expired.")
 
-        if is_owner:
-            return story
-
-        if is_authenticated:
+        if not is_owner and is_authenticated:
             is_blocked = UserBlockedUser.objects.filter(
                 Q(blocker=story.user, blocked_user=requesting_user)
                 | Q(blocker=requesting_user, blocked_user=story.user)
             ).exists()
             if is_blocked:
                 raise PermissionDeniedError("You cannot view this user's story.")
+
+        if is_post_share:
+            root_post = story.root_source_post or story.source_post
+            if not root_post:
+                raise ResourceNotFoundError("Story not found.")
+            get_post_detail_by_id(post_id=root_post.id, requesting_user=requesting_user, for_management=False)
+            return story
+
+        if is_owner:
+            return story
 
         if not Story.objects.filter(moment_audience_filter(requesting_user), pk=story.pk).exists():
             raise PermissionDeniedError("This moment is restricted to its audience.")
@@ -529,25 +592,32 @@ def get_story_detail(
     if (story.is_expired or story.is_archived) and not is_staff_or_owner:
         raise ResourceNotFoundError("Story not found or has expired.")
 
+    if not is_staff_or_owner:
+        is_member = (
+            is_authenticated
+            and Member.objects.filter(gym=gym).filter(Q(user=requesting_user) | Q(email=requesting_user.email)).exists()
+        )
+        if gym_setting and gym_setting.is_deactivated and not is_member:
+            raise DomainValidationError("This gym is deactivated.")
+
+        if is_authenticated and GymBlockedUser.objects.filter(gym=gym, user=requesting_user).exists():
+            raise PermissionDeniedError("You have been blocked by this gym.")
+
+        if not check_posts_age_restriction(gym, requesting_user):
+            raise PermissionDeniedError("This gym's content is age-restricted. You do not meet the minimum age requirement.")
+
+    if is_post_share:
+        root_post = story.root_source_post or story.source_post
+        if not root_post:
+            raise ResourceNotFoundError("Story not found.")
+        get_post_detail_by_id(post_id=root_post.id, requesting_user=requesting_user, for_management=False)
+        return story
+
     if is_staff_or_owner:
         return story
 
     if not Story.objects.filter(moment_audience_filter(requesting_user, gym=True), pk=story.pk).exists():
         raise PermissionDeniedError("This moment is restricted to its gym audience.")
-
-    is_member = (
-        is_authenticated
-        and Member.objects.filter(gym=gym).filter(Q(user=requesting_user) | Q(email=requesting_user.email)).exists()
-    )
-
-    if gym_setting and gym_setting.is_deactivated and not is_member:
-        raise DomainValidationError("This gym is deactivated.")
-
-    if is_authenticated and GymBlockedUser.objects.filter(gym=gym, user=requesting_user).exists():
-        raise PermissionDeniedError("You have been blocked by this gym.")
-
-    if not check_posts_age_restriction(gym, requesting_user):
-        raise PermissionDeniedError("This gym's content is age-restricted. You do not meet the minimum age requirement.")
 
     if story.privacy == StoryPrivacyEnum.PRIVATE:
         raise PermissionDeniedError("This story is private.")

@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional, Generator, Dict, Set, List
-from django.db.models import QuerySet, Q, Count
+from django.db.models import Exists, OuterRef, QuerySet, Q, Count
 from django.utils import timezone
 
 from apps.gyms.models import Gym, GymSetting, GymBlockedUser, GymFollow
@@ -162,14 +162,15 @@ def check_posts_age_restriction(gym: Gym, requesting_user=None) -> bool:
     return policy not in excluded
 
 
-def can_view_post_with_context(
+def _can_view_single_post_with_context(
     post: GymPost,
     requesting_user: Optional[User],
     social_ctx: Dict[str, object],
+    *,
+    check_privacy: bool = True,
 ) -> bool:
     """
-    Zero-query visibility check for a prefetched GymPost (e.g. nested source_post in a repost).
-    Prevents IDOR leaks when someone reposts a restricted/private post.
+    Zero-query visibility check for a single prefetched GymPost.
     """
     is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))
     is_superuser = bool(is_authenticated and requesting_user.is_superuser)
@@ -191,17 +192,27 @@ def can_view_post_with_context(
         is_owner = is_superuser or (is_authenticated and requesting_user.id == post.author_user_id)
         if author_setting and author_setting.is_deactivated and not is_owner:
             return False
-        if is_owner:
+        if not is_owner and post.author_user_id in blocked_user_ids:
+            return False
+        if not check_privacy or is_owner:
             return True
 
-        if post.author_user_id in blocked_user_ids:
-            return False
         if post.privacy == PostPrivacyEnum.PRIVATE:
             return False
 
         is_follower = post.author_user_id in followed_user_ids
         if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_follower:
             return False
+        if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
+            if not is_follower or not is_authenticated:
+                return False
+            if not any(u.id == requesting_user.id for u in post.audience_users.all()):
+                return False
+        if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
+            if not is_follower:
+                return False
+            if is_authenticated and any(u.id == requesting_user.id for u in post.audience_users.all()):
+                return False
 
         profile = getattr(author, "profile", None)
         if profile and profile.is_private and not is_follower:
@@ -232,36 +243,247 @@ def can_view_post_with_context(
     if setting and setting.posts_age_restriction in excluded_age_policies:
         return False
 
+    if not check_privacy:
+        return True
+
     if post.privacy == PostPrivacyEnum.PRIVATE:
         return False
     if post.privacy == PostPrivacyEnum.FOLLOWERS and post.gym_id not in followed_gym_ids:
         return False
+    if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
+        if post.gym_id not in followed_gym_ids or not is_authenticated:
+            return False
+        if not any(u.id == requesting_user.id for u in post.audience_users.all()):
+            return False
+    if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
+        if post.gym_id not in followed_gym_ids:
+            return False
+        if is_authenticated and any(u.id == requesting_user.id for u in post.audience_users.all()):
+            return False
     if post.privacy in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY) and not is_connected:
         return False
 
     return True
 
 
-def _build_base_posts_queryset() -> QuerySet[GymPost]:
-    """Returns an optimized base queryset with required foreign keys, source_post, and media prefetched."""
-    return (
-        GymPost.objects.all()
-        .select_related(
-            "gym",
-            "gym__settings",
-            "author_user",
-            "author_user__profile",
-            "author_user__settings",
-            "source_post",
-            "source_post__gym",
-            "source_post__gym__settings",
-            "source_post__author_user",
-            "source_post__author_user__profile",
-            "source_post__author_user__settings",
-        )
-        .prefetch_related("media_attachments", "source_post__media_attachments")
-        .annotate(media_count=Count("media_attachments", distinct=True))
+def can_view_post_with_context(
+    post: GymPost,
+    requesting_user: Optional[User],
+    social_ctx: Dict[str, object],
+) -> bool:
+    """
+    Zero-query visibility check for a prefetched GymPost.
+    For reposts, ignores the sharer's privacy setting and enforces the root original post's privacy.
+    """
+    if post.is_repost:
+        if not _can_view_single_post_with_context(post, requesting_user, social_ctx, check_privacy=False):
+            return False
+        root_post = post.root_source_post or post.source_post
+        if not root_post:
+            return False
+        return _can_view_single_post_with_context(root_post, requesting_user, social_ctx, check_privacy=True)
+
+    return _can_view_single_post_with_context(post, requesting_user, social_ctx, check_privacy=True)
+
+
+def build_post_visibility_q(
+    requesting_user: Optional[User],
+    social_ctx: Dict[str, object],
+    prefix: str = "",
+) -> Q:
+    """
+    Constructs a reusable ORM Q filter enforcing full GymPost visibility
+    (lifecycle, blocklists, gym age restrictions, profile privacy, and post privacy/audience)
+    for either direct posts (prefix="") or linked root posts (prefix="root_source_post__").
+    """
+    p = prefix
+    id_ref = "pk" if not prefix else f"{prefix[:-2]}_id"
+    is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))
+    is_superuser = bool(is_authenticated and requesting_user.is_superuser)
+    connected_gym_ids = social_ctx.get("connected_gym_ids", set())
+    staff_or_owned_gym_ids = social_ctx.get("staff_or_owned_gym_ids", set())
+    followed_gym_ids = social_ctx.get("followed_gym_ids", set())
+    followed_user_ids = social_ctx.get("followed_user_ids", set())
+    blocked_gym_ids = social_ctx.get("blocked_gym_ids", set())
+    blocked_user_ids = social_ctx.get("blocked_user_ids", set())
+    restricted_policies = list(social_ctx.get("excluded_age_policies", set()))
+
+    base_q = ~Q(**{f"{p}author_user__settings__is_deleted": True}) & ~Q(
+        **{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}gym__settings__is_deleted": True}
     )
+
+    if is_authenticated:
+        base_q &= ~(
+            Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER, f"{p}author_user__settings__is_deactivated": True})
+            & ~Q(**{f"{p}author_user": requesting_user})
+        )
+    else:
+        base_q &= ~Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER, f"{p}author_user__settings__is_deactivated": True})
+
+    if blocked_user_ids:
+        base_q &= ~Q(**{f"{p}author_user_id__in": blocked_user_ids})
+    if blocked_gym_ids:
+        base_q &= ~(
+            Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}gym_id__in": blocked_gym_ids})
+            & ~Q(**{f"{p}gym_id__in": staff_or_owned_gym_ids})
+        )
+    if not is_superuser and restricted_policies:
+        base_q &= ~(
+            Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}gym__settings__posts_age_restriction__in": restricted_policies})
+            & ~Q(**{f"{p}gym_id__in": staff_or_owned_gym_ids})
+        )
+
+    user_not_private_q = Q(**{f"{p}author_user__profile__isnull": True}) | Q(
+        **{f"{p}author_user__profile__is_private": False}
+    )
+    gym_published_q = Q(**{f"{p}gym__settings__isnull": True}) | Q(**{f"{p}gym__settings__is_published": True})
+    gym_active_filter = Q(**{f"{p}gym__settings__isnull": True}) | (
+        Q(**{f"{p}gym__settings__is_published": True}) & Q(**{f"{p}gym__settings__is_deactivated": False})
+    )
+
+    if not is_authenticated:
+        user_public_q = Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER, f"{p}privacy": PostPrivacyEnum.PUBLIC}) & user_not_private_q
+        gym_public_q = Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}privacy": PostPrivacyEnum.PUBLIC}) & gym_active_filter
+        return base_q & (user_public_q | gym_public_q)
+
+    selected_q = Exists(
+        GymPost.audience_users.through.objects.filter(
+            gympost_id=OuterRef(id_ref),
+            user_id=requesting_user.id,
+        )
+    )
+
+    user_own_q = (
+        Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER})
+        if is_superuser
+        else Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER, f"{p}author_user": requesting_user})
+    )
+    user_public_q = Q(**{f"{p}owner_type": PostOwnerTypeEnum.USER, f"{p}privacy": PostPrivacyEnum.PUBLIC}) & (
+        user_not_private_q | Q(**{f"{p}author_user_id__in": followed_user_ids}) | Q(**{f"{p}author_user": requesting_user})
+    )
+    user_followers_q = Q(
+        **{
+            f"{p}owner_type": PostOwnerTypeEnum.USER,
+            f"{p}privacy": PostPrivacyEnum.FOLLOWERS,
+            f"{p}author_user_id__in": followed_user_ids,
+        }
+    )
+    user_only_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.USER,
+                f"{p}privacy": PostPrivacyEnum.ONLY_FOLLOWERS,
+                f"{p}author_user_id__in": followed_user_ids,
+            }
+        )
+        & selected_q
+    )
+    user_except_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.USER,
+                f"{p}privacy": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+                f"{p}author_user_id__in": followed_user_ids,
+            }
+        )
+        & ~selected_q
+    )
+
+    gym_staff_q = (
+        Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM})
+        if is_superuser
+        else Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}gym_id__in": staff_or_owned_gym_ids})
+    )
+    gym_visible_state_q = gym_published_q & (gym_active_filter | Q(**{f"{p}gym_id__in": connected_gym_ids}))
+    gym_public_q = Q(**{f"{p}owner_type": PostOwnerTypeEnum.GYM, f"{p}privacy": PostPrivacyEnum.PUBLIC}) & gym_visible_state_q
+    gym_followers_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.GYM,
+                f"{p}privacy": PostPrivacyEnum.FOLLOWERS,
+                f"{p}gym_id__in": followed_gym_ids,
+            }
+        )
+        & gym_visible_state_q
+    )
+    gym_only_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.GYM,
+                f"{p}privacy": PostPrivacyEnum.ONLY_FOLLOWERS,
+                f"{p}gym_id__in": followed_gym_ids,
+            }
+        )
+        & gym_visible_state_q
+        & selected_q
+    )
+    gym_except_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.GYM,
+                f"{p}privacy": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+                f"{p}gym_id__in": followed_gym_ids,
+            }
+        )
+        & gym_visible_state_q
+        & ~selected_q
+    )
+    gym_members_q = (
+        Q(
+            **{
+                f"{p}owner_type": PostOwnerTypeEnum.GYM,
+                f"{p}privacy__in": [PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY],
+                f"{p}gym_id__in": connected_gym_ids,
+            }
+        )
+        & gym_published_q
+    )
+
+    return base_q & (
+        user_own_q
+        | user_public_q
+        | user_followers_q
+        | user_only_q
+        | user_except_q
+        | gym_staff_q
+        | gym_public_q
+        | gym_followers_q
+        | gym_only_q
+        | gym_except_q
+        | gym_members_q
+    )
+
+
+def _build_base_posts_queryset(*, include_prefetches: bool = True) -> QuerySet[GymPost]:
+    """Returns an optimized base queryset with required foreign keys, source_post, and optional media/audience prefetches."""
+    qs = GymPost.objects.all().select_related(
+        "gym",
+        "gym__settings",
+        "author_user",
+        "author_user__profile",
+        "author_user__settings",
+        "source_post",
+        "source_post__gym",
+        "source_post__gym__settings",
+        "source_post__author_user",
+        "source_post__author_user__profile",
+        "source_post__author_user__settings",
+        "root_source_post",
+        "root_source_post__gym",
+        "root_source_post__gym__settings",
+        "root_source_post__author_user",
+        "root_source_post__author_user__profile",
+        "root_source_post__author_user__settings",
+    )
+    if include_prefetches:
+        qs = qs.prefetch_related(
+            "media_attachments",
+            "audience_users",
+            "source_post__media_attachments",
+            "source_post__audience_users",
+            "root_source_post__audience_users",
+        ).annotate(media_count=Count("media_attachments", distinct=True))
+    return qs
 
 
 def _apply_feed_search(qs: QuerySet[GymPost], search: Optional[str]) -> QuerySet[GymPost]:
@@ -279,14 +501,56 @@ def _apply_feed_search(qs: QuerySet[GymPost], search: Optional[str]) -> QuerySet
     )
 
 
-def _apply_privacy_filter(qs: QuerySet[GymPost], privacy_filter: Optional[str]) -> QuerySet[GymPost]:
-    """Applies post privacy filter ('public', 'followers', 'members_only', 'private')."""
+def _normalize_privacy_filter_value(privacy_filter: Optional[str]) -> Optional[str]:
     if not privacy_filter:
-        return qs
+        return None
     val = privacy_filter.strip().lower().replace(" ", "_")
+    aliases = {
+        "only_some_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "only_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "only": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "specific_followers": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "specific_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "except_some_people": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "except_people": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "except": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "followers_except": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+    }
+    return aliases.get(val, val)
+
+
+def _apply_privacy_filter(
+    qs: QuerySet[GymPost],
+    privacy_filter: Optional[str],
+    *,
+    use_effective_privacy: bool = True,
+) -> QuerySet[GymPost]:
+    """Applies post privacy filter ('public', 'followers', 'only_followers', 'except_followers', 'members_only', 'private')."""
+    val = _normalize_privacy_filter_value(privacy_filter)
+    if not val:
+        return qs
+
     if val in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY):
-        return qs.filter(privacy__in=[PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY])
-    if val in (PostPrivacyEnum.PUBLIC, PostPrivacyEnum.FOLLOWERS, PostPrivacyEnum.PRIVATE):
+        priv_vals = [PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY]
+        if use_effective_privacy:
+            return qs.filter(
+                (Q(is_repost=False) & Q(privacy__in=priv_vals))
+                | (Q(is_repost=True) & Q(root_source_post__privacy__in=priv_vals))
+            )
+        return qs.filter(privacy__in=priv_vals)
+
+    if val in (
+        PostPrivacyEnum.PUBLIC,
+        PostPrivacyEnum.FOLLOWERS,
+        PostPrivacyEnum.ONLY_FOLLOWERS,
+        PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        PostPrivacyEnum.PRIVATE,
+    ):
+        if use_effective_privacy:
+            return qs.filter(
+                (Q(is_repost=False) & Q(privacy=val))
+                | (Q(is_repost=True) & Q(root_source_post__privacy=val))
+            )
         return qs.filter(privacy=val)
     return qs
 
@@ -328,9 +592,8 @@ def _list_personalized_feed(
     social_ctx: Optional[Dict[str, object]] = None,
 ) -> QuerySet[GymPost]:
     """
-    Constructs personalized community & profile feed for an authenticated user:
-    - Personal user posts & reposts (public, followers, own private)
-    - Gym posts & reposts (public, followers, members_only, managed private)
+    Constructs personalized community & profile feed for an authenticated user.
+    Original posts follow their own privacy; reposts strictly follow the root original post's privacy.
     """
     if social_ctx is None:
         social_ctx = get_user_social_context(requesting_user)
@@ -349,13 +612,16 @@ def _list_personalized_feed(
         .exclude(Q(owner_type=PostOwnerTypeEnum.GYM) & Q(gym__settings__is_deleted=True))
     )
 
-    # Exclude blocked entities
+    # Exclude sharer/author blocked entities and gym lifecycle/age restrictions
     if blocked_gym_ids:
         qs = qs.exclude(Q(owner_type=PostOwnerTypeEnum.GYM) & Q(gym_id__in=blocked_gym_ids) & ~Q(gym_id__in=staff_or_owned_gym_ids))
     if blocked_user_ids:
         qs = qs.exclude(author_user_id__in=blocked_user_ids)
 
-    # Enforce age restriction across gyms
+    gym_published_q = Q(owner_type=PostOwnerTypeEnum.USER) | Q(gym__settings__isnull=True) | Q(gym__settings__is_published=True) | Q(gym_id__in=staff_or_owned_gym_ids)
+    gym_deactivated_ok_q = Q(owner_type=PostOwnerTypeEnum.USER) | Q(gym__settings__isnull=True) | Q(gym__settings__is_deactivated=False) | Q(gym_id__in=connected_gym_ids)
+    qs = qs.filter(gym_published_q & gym_deactivated_ok_q)
+
     if not requesting_user.is_superuser and restricted_policies:
         qs = qs.exclude(
             Q(owner_type=PostOwnerTypeEnum.GYM)
@@ -363,52 +629,12 @@ def _list_personalized_feed(
             & ~Q(gym_id__in=staff_or_owned_gym_ids)
         )
 
-    user_not_private_q = Q(author_user__profile__isnull=True) | Q(author_user__profile__is_private=False)
-    gym_active_filter = Q(gym__settings__isnull=True) | (
-        Q(gym__settings__is_published=True) & Q(gym__settings__is_deactivated=False)
+    direct_visible_q = Q(is_repost=False) & build_post_visibility_q(requesting_user, social_ctx, prefix="")
+    repost_visible_q = (
+        Q(is_repost=True, root_source_post__isnull=False)
+        & build_post_visibility_q(requesting_user, social_ctx, prefix="root_source_post__")
     )
-    gym_published_q = Q(gym__settings__isnull=True) | Q(gym__settings__is_published=True)
-
-    # Personal User post/repost visibility
-    user_own_q = Q(owner_type=PostOwnerTypeEnum.USER, author_user=requesting_user)
-    user_public_q = (
-        Q(owner_type=PostOwnerTypeEnum.USER, privacy=PostPrivacyEnum.PUBLIC)
-        & (user_not_private_q | Q(author_user_id__in=followed_user_ids) | Q(author_user=requesting_user))
-    )
-    user_followers_q = Q(
-        owner_type=PostOwnerTypeEnum.USER,
-        privacy=PostPrivacyEnum.FOLLOWERS,
-        author_user_id__in=followed_user_ids,
-    )
-
-    # Gym post/repost visibility
-    gym_staff_q = Q(owner_type=PostOwnerTypeEnum.GYM, gym_id__in=staff_or_owned_gym_ids)
-    gym_public_q = (
-        Q(owner_type=PostOwnerTypeEnum.GYM, privacy=PostPrivacyEnum.PUBLIC)
-        & (gym_active_filter | Q(gym_id__in=connected_gym_ids))
-    )
-    gym_followers_q = (
-        Q(owner_type=PostOwnerTypeEnum.GYM, privacy=PostPrivacyEnum.FOLLOWERS, gym_id__in=followed_gym_ids)
-        & (gym_active_filter | Q(gym_id__in=connected_gym_ids))
-    )
-    gym_members_q = (
-        Q(
-            owner_type=PostOwnerTypeEnum.GYM,
-            privacy__in=[PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY],
-            gym_id__in=connected_gym_ids,
-        )
-        & gym_published_q
-    )
-
-    all_visible_q = (
-        user_own_q
-        | user_public_q
-        | user_followers_q
-        | gym_staff_q
-        | gym_public_q
-        | gym_followers_q
-        | gym_members_q
-    )
+    all_visible_q = direct_visible_q | repost_visible_q
 
     canonical_feed_type = normalize_feed_type(feed_type)
 
@@ -421,12 +647,16 @@ def _list_personalized_feed(
     elif canonical_feed_type == FeedTypeEnum.CONNECTED:
         qs = qs.filter(all_visible_q & Q(owner_type=PostOwnerTypeEnum.GYM, gym_id__in=connected_gym_ids))
     elif canonical_feed_type == FeedTypeEnum.PUBLIC:
-        qs = qs.filter(all_visible_q & Q(privacy=PostPrivacyEnum.PUBLIC))
+        public_effective_q = (
+            Q(is_repost=False, privacy=PostPrivacyEnum.PUBLIC)
+            | Q(is_repost=True, root_source_post__privacy=PostPrivacyEnum.PUBLIC)
+        )
+        qs = qs.filter(all_visible_q & public_effective_q)
     else:
         qs = qs.filter(all_visible_q)
 
     qs = _apply_optional_feed_filters(qs, owner_type=owner_type, user_id=user_id, is_repost=is_repost)
-    qs = _apply_privacy_filter(qs, privacy_filter)
+    qs = _apply_privacy_filter(qs, privacy_filter, use_effective_privacy=True)
     qs = _apply_feed_search(qs, search)
 
     return qs.distinct().order_by("-published_at")
@@ -440,42 +670,43 @@ def _list_guest_feed(
     user_id: Optional[uuid.UUID] = None,
     is_repost: Optional[bool] = None,
 ) -> QuerySet[GymPost]:
-    """Constructs community feed for unauthenticated guests (public posts/reposts only)."""
+    """Constructs community feed for unauthenticated guests (effectively public posts/reposts only)."""
     canonical_feed_type = normalize_feed_type(feed_type)
     if canonical_feed_type in (FeedTypeEnum.FOLLOWED, FeedTypeEnum.CONNECTED):
         return GymPost.objects.none()
 
-    if privacy_filter:
-        val = privacy_filter.strip().lower().replace(" ", "_")
-        if val in (
-            PostPrivacyEnum.MEMBERS_ONLY,
-            PostPrivacyEnum.GYM_MEMBERS_ONLY,
-            PostPrivacyEnum.FOLLOWERS,
-            PostPrivacyEnum.PRIVATE,
-        ):
-            return GymPost.objects.none()
+    val = _normalize_privacy_filter_value(privacy_filter)
+    if val and val != PostPrivacyEnum.PUBLIC:
+        return GymPost.objects.none()
 
-    excluded_policies = get_excluded_age_policy_codes(None)
+    guest_ctx = get_user_social_context(None)
+    excluded_policies = list(guest_ctx["excluded_age_policies"])
 
-    user_public_q = (
+    sharer_gym_ok_q = (
         Q(owner_type=PostOwnerTypeEnum.USER)
-        & Q(privacy=PostPrivacyEnum.PUBLIC)
-        & (Q(author_user__profile__isnull=True) | Q(author_user__profile__is_private=False))
+        | (
+            Q(owner_type=PostOwnerTypeEnum.GYM)
+            & (Q(gym__settings__isnull=True) | (
+                Q(gym__settings__is_deleted=False)
+                & Q(gym__settings__is_published=True)
+                & Q(gym__settings__is_deactivated=False)
+                & ~Q(gym__settings__posts_age_restriction__in=excluded_policies)
+            ))
+        )
     )
-    gym_public_q = (
-        Q(owner_type=PostOwnerTypeEnum.GYM)
-        & Q(privacy=PostPrivacyEnum.PUBLIC)
-        & Q(gym__settings__is_deleted=False)
-        & Q(gym__settings__is_published=True)
-        & Q(gym__settings__is_deactivated=False)
-        & ~Q(gym__settings__posts_age_restriction__in=excluded_policies)
+
+    direct_visible_q = Q(is_repost=False) & build_post_visibility_q(None, guest_ctx, prefix="")
+    repost_visible_q = (
+        Q(is_repost=True, root_source_post__isnull=False)
+        & build_post_visibility_q(None, guest_ctx, prefix="root_source_post__")
     )
 
     qs = (
         _build_base_posts_queryset()
         .exclude(author_user__settings__is_deleted=True)
-        .exclude(author_user__settings__is_deactivated=True)
-        .filter(user_public_q | gym_public_q)
+        .exclude(Q(owner_type=PostOwnerTypeEnum.USER) & Q(author_user__settings__is_deactivated=True))
+        .filter(sharer_gym_ok_q)
+        .filter(direct_visible_q | repost_visible_q)
     )
 
     qs = _apply_optional_feed_filters(qs, owner_type=owner_type, user_id=user_id, is_repost=is_repost)
@@ -490,6 +721,7 @@ def _list_single_gym_feed(
     search: Optional[str] = None,
     requesting_user=None,
     is_repost: Optional[bool] = None,
+    social_ctx: Optional[Dict[str, object]] = None,
 ) -> QuerySet[GymPost]:
     """Retrieves posts and reposts for a specific gym profile feed with lifecycle and visibility checks."""
     setting = getattr(gym, "settings", None)
@@ -528,27 +760,42 @@ def _list_single_gym_feed(
         gym=gym,
     ).order_by("-published_at")
 
+    if social_ctx is None:
+        social_ctx = get_user_social_context(requesting_user)
+
     if is_owner_or_staff:
-        allowed_privacies = [
-            PostPrivacyEnum.PUBLIC,
-            PostPrivacyEnum.FOLLOWERS,
-            PostPrivacyEnum.MEMBERS_ONLY,
-            PostPrivacyEnum.GYM_MEMBERS_ONLY,
-            PostPrivacyEnum.PRIVATE,
-        ]
+        direct_q = Q(is_repost=False)
     else:
         allowed_privacies = [PostPrivacyEnum.PUBLIC]
         if is_member_or_staff:
             allowed_privacies.extend([PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY])
-        if is_authenticated and GymFollow.objects.filter(user=requesting_user, gym=gym).exists():
+        is_follower = is_authenticated and GymFollow.objects.filter(user=requesting_user, gym=gym).exists()
+        if is_follower:
             allowed_privacies.append(PostPrivacyEnum.FOLLOWERS)
 
-    qs = qs.filter(privacy__in=allowed_privacies)
-    qs = _apply_privacy_filter(qs, privacy_filter)
+        direct_priv_q = Q(privacy__in=allowed_privacies)
+        if is_follower:
+            selected_q = Exists(
+                GymPost.audience_users.through.objects.filter(
+                    gympost_id=OuterRef("pk"),
+                    user_id=requesting_user.id,
+                )
+            )
+            direct_priv_q |= Q(privacy=PostPrivacyEnum.ONLY_FOLLOWERS) & selected_q
+            direct_priv_q |= Q(privacy=PostPrivacyEnum.EXCEPT_FOLLOWERS) & ~selected_q
+        direct_q = Q(is_repost=False) & direct_priv_q
+
+    repost_q = (
+        Q(is_repost=True, root_source_post__isnull=False)
+        & build_post_visibility_q(requesting_user, social_ctx, prefix="root_source_post__")
+    )
+
+    qs = qs.filter(direct_q | repost_q)
+    qs = _apply_privacy_filter(qs, privacy_filter, use_effective_privacy=True)
     if is_repost is not None:
         qs = qs.filter(is_repost=bool(is_repost))
     qs = _apply_feed_search(qs, search)
-    return qs
+    return qs.distinct()
 
 
 def list_gym_feed(
@@ -577,6 +824,7 @@ def list_gym_feed(
             search=search,
             requesting_user=requesting_user,
             is_repost=is_repost,
+            social_ctx=social_ctx,
         )
 
     elif requesting_user and getattr(requesting_user, "is_authenticated", False):
@@ -605,6 +853,7 @@ def list_gym_feed(
         muted = requesting_user.mute_preferences.filter(posts=True).values("target_id")
         qs = qs.exclude(owner_type=PostOwnerTypeEnum.USER, author_user_id__in=muted)
         qs = qs.exclude(source_post__owner_type=PostOwnerTypeEnum.USER, source_post__author_user_id__in=muted)
+        qs = qs.exclude(root_source_post__owner_type=PostOwnerTypeEnum.USER, root_source_post__author_user_id__in=muted)
     return qs
 
 
@@ -638,7 +887,7 @@ def list_my_posts(
     else:
         qs = qs.filter(owner_type=PostOwnerTypeEnum.USER, author_user=user)
 
-    qs = _apply_privacy_filter(qs, privacy_filter)
+    qs = _apply_privacy_filter(qs, privacy_filter, use_effective_privacy=False)
     if is_repost is not None:
         qs = qs.filter(is_repost=bool(is_repost))
     qs = _apply_feed_search(qs, search)
@@ -650,6 +899,8 @@ def _check_gym_post_access(
     gym: Gym,
     is_member_or_staff: bool = False,
     requesting_user=None,
+    *,
+    check_privacy: bool = True,
 ) -> None:
     setting = getattr(gym, "settings", None)
     if not setting:
@@ -681,6 +932,9 @@ def _check_gym_post_access(
     if not check_posts_age_restriction(gym, requesting_user):
         raise PermissionDeniedError("This gym's posts are age-restricted. You do not meet the minimum age requirement.")
 
+    if not check_privacy:
+        return
+
     if post.privacy == PostPrivacyEnum.PRIVATE:
         raise PermissionDeniedError("This post is private.")
 
@@ -689,8 +943,70 @@ def _check_gym_post_access(
         if not is_follower:
             raise PermissionDeniedError("This post is restricted to gym followers.")
 
+    if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
+        is_follower = is_authenticated and GymFollow.objects.filter(user=requesting_user, gym=gym).exists()
+        if not is_follower or not post.audience_users.filter(pk=requesting_user.pk).exists():
+            raise PermissionDeniedError("This post is restricted to selected gym followers.")
+
+    if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
+        is_follower = is_authenticated and GymFollow.objects.filter(user=requesting_user, gym=gym).exists()
+        if not is_follower or post.audience_users.filter(pk=requesting_user.pk).exists():
+            raise PermissionDeniedError("You do not have permission to view this post.")
+
     if post.privacy in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY) and not is_member_or_staff:
         raise PermissionDeniedError("This post is restricted to gym members.")
+
+
+def _check_user_post_access(
+    post: GymPost,
+    requesting_user=None,
+    *,
+    check_privacy: bool = True,
+) -> None:
+    is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))
+    author = post.author_user
+    is_owner = is_authenticated and (requesting_user.id == author.id or requesting_user.is_superuser)
+    author_setting = author.get_settings()
+    if author_setting.is_deleted:
+        raise ResourceNotFoundError("Post not found.")
+    if author_setting.is_deactivated and not is_owner:
+        raise ResourceNotFoundError("Post not found.")
+
+    if is_owner:
+        return
+
+    if is_authenticated:
+        is_blocked = UserBlockedUser.objects.filter(
+            Q(blocker=author, blocked_user=requesting_user)
+            | Q(blocker=requesting_user, blocked_user=author)
+        ).exists()
+        if is_blocked:
+            raise PermissionDeniedError("You cannot view this user's post.")
+
+    if not check_privacy:
+        return
+
+    if post.privacy == PostPrivacyEnum.PRIVATE:
+        raise PermissionDeniedError("This post is private.")
+
+    is_follower = (
+        is_authenticated
+        and UserFollow.objects.filter(follower=requesting_user, followed_user=author).exists()
+    )
+    if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_follower:
+        raise PermissionDeniedError("This post is restricted to followers.")
+
+    if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
+        if not is_follower or not post.audience_users.filter(pk=requesting_user.pk).exists():
+            raise PermissionDeniedError("This post is restricted to selected followers.")
+
+    if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
+        if not is_follower or post.audience_users.filter(pk=requesting_user.pk).exists():
+            raise PermissionDeniedError("You do not have permission to view this post.")
+
+    profile = getattr(author, "profile", None)
+    if profile and profile.is_private and not is_follower:
+        raise PermissionDeniedError("This user's account is private.")
 
 
 def get_post_detail(
@@ -728,12 +1044,33 @@ def get_post_detail(
     except GymPost.DoesNotExist:
         raise ResourceNotFoundError("Post not found.")
 
+    if post.is_repost:
+        if not is_owner_or_staff:
+            _check_gym_post_access(
+                post=post,
+                gym=gym,
+                is_member_or_staff=is_member_or_staff,
+                requesting_user=requesting_user,
+                check_privacy=False,
+            )
+        root_post = post.root_source_post or post.source_post
+        if not root_post:
+            raise ResourceNotFoundError("Post not found.")
+        get_post_detail_by_id(
+            post_id=root_post.id,
+            requesting_user=requesting_user,
+            for_management=False,
+            include_prefetches=False,
+        )
+        return post
+
     if not is_owner_or_staff:
         _check_gym_post_access(
             post=post,
             gym=gym,
             is_member_or_staff=is_member_or_staff,
             requesting_user=requesting_user,
+            check_privacy=True,
         )
 
     return post
@@ -743,12 +1080,15 @@ def get_post_detail_by_id(
     post_id: uuid.UUID,
     requesting_user=None,
     for_management: bool = False,
+    *,
+    include_prefetches: bool = True,
 ) -> GymPost:
     """
     Retrieves a single post or repost (Personal User or Gym) by UUID,
     enforcing owner-type privacy, blocklist, lifecycle, and age restriction rules.
+    For reposts, strictly enforces the root original post's privacy (ignoring sharer's privacy).
     """
-    post = _build_base_posts_queryset().filter(id=post_id).first()
+    post = _build_base_posts_queryset(include_prefetches=include_prefetches).filter(id=post_id).first()
     if not post:
         raise ResourceNotFoundError("Post not found.")
 
@@ -757,40 +1097,39 @@ def get_post_detail_by_id(
 
     is_authenticated = bool(requesting_user and getattr(requesting_user, "is_authenticated", False))
 
-    if post.owner_type == PostOwnerTypeEnum.USER or post.gym is None:
-        author = post.author_user
-        is_owner = is_authenticated and (requesting_user.id == author.id or requesting_user.is_superuser)
-        author_setting = author.get_settings()
-        if author_setting.is_deleted:
+    if post.is_repost:
+        if post.owner_type == PostOwnerTypeEnum.USER or post.gym is None:
+            _check_user_post_access(post, requesting_user=requesting_user, check_privacy=False)
+        else:
+            gym = post.gym
+            is_member_or_staff = False
+            if is_authenticated:
+                if gym.owner_user_id == requesting_user.id or requesting_user.is_superuser:
+                    is_member_or_staff = True
+                elif GymStaffAssignment.objects.filter(gym=gym, user=requesting_user, status=StaffStatus.ACTIVE).exists():
+                    is_member_or_staff = True
+                elif Member.objects.filter(gym=gym).filter(Q(user=requesting_user) | Q(email=requesting_user.email)).exists():
+                    is_member_or_staff = True
+            _check_gym_post_access(
+                post=post,
+                gym=gym,
+                is_member_or_staff=is_member_or_staff,
+                requesting_user=requesting_user,
+                check_privacy=False,
+            )
+        root_post = post.root_source_post or post.source_post
+        if not root_post:
             raise ResourceNotFoundError("Post not found.")
-        if author_setting.is_deactivated and not is_owner:
-            raise ResourceNotFoundError("Post not found.")
-
-        if is_owner:
-            return post
-
-        if is_authenticated:
-            is_blocked = UserBlockedUser.objects.filter(
-                Q(blocker=author, blocked_user=requesting_user)
-                | Q(blocker=requesting_user, blocked_user=author)
-            ).exists()
-            if is_blocked:
-                raise PermissionDeniedError("You cannot view this user's post.")
-
-        if post.privacy == PostPrivacyEnum.PRIVATE:
-            raise PermissionDeniedError("This post is private.")
-
-        is_follower = (
-            is_authenticated
-            and UserFollow.objects.filter(follower=requesting_user, followed_user=author).exists()
+        get_post_detail_by_id(
+            post_id=root_post.id,
+            requesting_user=requesting_user,
+            for_management=False,
+            include_prefetches=False,
         )
-        if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_follower:
-            raise PermissionDeniedError("This post is restricted to followers.")
+        return post
 
-        profile = getattr(author, "profile", None)
-        if profile and profile.is_private and not is_follower:
-            raise PermissionDeniedError("This user's account is private.")
-
+    if post.owner_type == PostOwnerTypeEnum.USER or post.gym is None:
+        _check_user_post_access(post, requesting_user=requesting_user, check_privacy=True)
         return post
 
     gym = post.gym
@@ -808,6 +1147,7 @@ def get_post_detail_by_id(
         gym=gym,
         is_member_or_staff=is_member_or_staff,
         requesting_user=requesting_user,
+        check_privacy=True,
     )
     return post
 

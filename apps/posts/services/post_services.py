@@ -35,8 +35,8 @@ logger = logging.getLogger(__name__)
 def normalize_post_privacy(privacy: Optional[str], owner_type: str) -> str:
     """
     Validates and normalizes post/repost privacy according to owner_type:
-    - Public users ('user'): public, followers, private
-    - Gyms ('gym'): public, followers, members_only (alias gym_members_only), private
+    - Public users ('user'): public, followers, only_followers, except_followers, private
+    - Gyms ('gym'): public, followers, only_followers, except_followers, members_only (alias gym_members_only), private
     """
     if privacy is None or (isinstance(privacy, str) and not privacy.strip()):
         return PostPrivacyEnum.PUBLIC
@@ -45,11 +45,23 @@ def normalize_post_privacy(privacy: Optional[str], owner_type: str) -> str:
         raise DomainValidationError("Privacy must be a valid string.")
 
     cleaned = privacy.strip().lower().replace(" ", "_")
+    privacy_aliases = {
+        "only_some_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "only_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "only": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "specific_followers": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "specific_people": PostPrivacyEnum.ONLY_FOLLOWERS,
+        "except_some_people": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "except_people": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "except": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+        "followers_except": PostPrivacyEnum.EXCEPT_FOLLOWERS,
+    }
+    cleaned = privacy_aliases.get(cleaned, cleaned)
 
     if owner_type == PostOwnerTypeEnum.USER:
         if cleaned in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY):
             raise DomainValidationError(
-                "Public user posts cannot use 'members_only' privacy. Allowed choices: public, followers, private."
+                "Public user posts cannot use 'members_only' privacy. Allowed choices: public, followers, only_followers, except_followers, private."
             )
         if cleaned not in USER_POST_PRIVACY_VALUES:
             raise DomainValidationError(
@@ -65,6 +77,50 @@ def normalize_post_privacy(privacy: Optional[str], owner_type: str) -> str:
         return cleaned
 
     raise DomainValidationError(f"Unsupported post owner_type '{owner_type}'.")
+
+
+def validate_post_audience_users(
+    *,
+    privacy: str,
+    follower_ids,
+    owner_type: str,
+    author_user: User,
+    gym: Optional[Gym] = None,
+) -> Optional[List[uuid.UUID]]:
+    """
+    Validates optional follower_ids for 'only_followers' and 'except_followers' post privacy.
+    Returns deduplicated UUID list (or None if follower_ids was not supplied).
+    """
+    if follower_ids is None:
+        return None
+    if not isinstance(follower_ids, (list, tuple, set)):
+        raise DomainValidationError("follower_ids must be a list of user UUIDs.")
+
+    parsed_ids: List[uuid.UUID] = []
+    seen = set()
+    for raw_id in follower_ids:
+        try:
+            uid = raw_id if isinstance(raw_id, uuid.UUID) else uuid.UUID(str(raw_id))
+        except (ValueError, TypeError, AttributeError):
+            raise DomainValidationError("Invalid user UUID in follower_ids.")
+        if uid not in seen:
+            seen.add(uid)
+            parsed_ids.append(uid)
+
+    if parsed_ids and privacy not in (PostPrivacyEnum.ONLY_FOLLOWERS, PostPrivacyEnum.EXCEPT_FOLLOWERS):
+        raise DomainValidationError(
+            "follower_ids is only valid when privacy is 'only_followers' or 'except_followers'."
+        )
+
+    if parsed_ids:
+        if owner_type == PostOwnerTypeEnum.GYM:
+            followers = GymFollow.objects.filter(gym=gym, user_id__in=parsed_ids)
+        else:
+            followers = UserFollow.objects.filter(followed_user=author_user, follower_id__in=parsed_ids)
+        if followers.count() != len(parsed_ids):
+            raise DomainValidationError("Select current followers only.")
+
+    return parsed_ids
 
 
 def normalize_repost_target(target: Optional[str]) -> str:
@@ -93,37 +149,13 @@ def normalize_repost_target(target: Optional[str]) -> str:
     )
 
 
-def validate_source_post_access(source_post_id, actor_user: User) -> GymPost:
-    """
-    Validates that source_post_id exists and is accessible to the requesting actor_user.
-    Supports both Personal User posts/reposts and Gym posts/reposts while preventing IDOR leaks.
-    """
-    try:
-        post_uuid = uuid.UUID(str(source_post_id))
-    except (ValueError, TypeError, AttributeError):
-        raise DomainValidationError("Invalid source_post_id UUID.")
-
-    post = (
-        GymPost.objects.select_related(
-            "gym",
-            "gym__settings",
-            "author_user",
-            "author_user__profile",
-            "author_user__settings",
-            "source_post",
-            "source_post__gym",
-            "source_post__gym__settings",
-            "source_post__author_user",
-            "source_post__author_user__profile",
-            "source_post__author_user__settings",
-        )
-        .prefetch_related("media_attachments", "source_post__media_attachments")
-        .filter(id=post_uuid)
-        .first()
-    )
-    if not post:
-        raise ResourceNotFoundError("Source post not found.")
-
+def _validate_single_post_access(
+    post: GymPost,
+    actor_user: User,
+    *,
+    check_privacy: bool = True,
+) -> None:
+    """Validates actor_user access to a single post (lifecycle, blocklist, age, and optionally privacy)."""
     if post.owner_type == PostOwnerTypeEnum.USER or post.gym is None:
         author = post.author_user
         is_owner = actor_user.is_superuser or actor_user.id == author.id
@@ -141,18 +173,27 @@ def validate_source_post_access(source_post_id, actor_user: User) -> GymPost:
             if is_blocked:
                 raise PermissionDeniedError("You cannot share or repost this user's post.")
 
-            if post.privacy == PostPrivacyEnum.PRIVATE:
-                raise PermissionDeniedError("You do not have permission to share or repost this private post.")
+            if check_privacy:
+                if post.privacy == PostPrivacyEnum.PRIVATE:
+                    raise PermissionDeniedError("You do not have permission to share or repost this private post.")
 
-            is_follower = UserFollow.objects.filter(follower=actor_user, followed_user=author).exists()
-            if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_follower:
-                raise PermissionDeniedError("This source post is restricted to followers.")
+                is_follower = UserFollow.objects.filter(follower=actor_user, followed_user=author).exists()
+                if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_follower:
+                    raise PermissionDeniedError("This source post is restricted to followers.")
+                if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS and (
+                    not is_follower or not post.audience_users.filter(pk=actor_user.pk).exists()
+                ):
+                    raise PermissionDeniedError("This source post is restricted to selected followers.")
+                if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS and (
+                    not is_follower or post.audience_users.filter(pk=actor_user.pk).exists()
+                ):
+                    raise PermissionDeniedError("You do not have permission to share or repost this post.")
 
-            profile = getattr(author, "profile", None)
-            if profile and profile.is_private and not is_follower:
-                raise PermissionDeniedError("This user's account is private.")
+                profile = getattr(author, "profile", None)
+                if profile and profile.is_private and not is_follower:
+                    raise PermissionDeniedError("This user's account is private.")
 
-        return post
+        return
 
     gym = post.gym
     setting = getattr(gym, "settings", None) or GymSetting.objects.filter(gym=gym).first()
@@ -184,21 +225,81 @@ def validate_source_post_access(source_post_id, actor_user: User) -> GymPost:
     if not check_posts_age_restriction(gym, actor_user):
         raise PermissionDeniedError("You do not meet the age requirement to share or repost this post.")
 
-    if post.privacy == PostPrivacyEnum.PRIVATE and not is_owner_or_staff:
+    if not check_privacy or is_owner_or_staff:
+        return
+
+    if post.privacy == PostPrivacyEnum.PRIVATE:
         raise PermissionDeniedError("You do not have permission to share or repost this private post.")
 
-    if post.privacy == PostPrivacyEnum.FOLLOWERS and not is_owner_or_staff:
-        is_follower = GymFollow.objects.filter(user=actor_user, gym=gym).exists()
-        if not is_follower:
+    if post.privacy == PostPrivacyEnum.FOLLOWERS:
+        if not GymFollow.objects.filter(user=actor_user, gym=gym).exists():
             raise PermissionDeniedError("This source post is restricted to gym followers.")
 
-    if post.privacy in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY) and not is_owner_or_staff:
+    if post.privacy == PostPrivacyEnum.ONLY_FOLLOWERS:
+        is_follower = GymFollow.objects.filter(user=actor_user, gym=gym).exists()
+        if not is_follower or not post.audience_users.filter(pk=actor_user.pk).exists():
+            raise PermissionDeniedError("This source post is restricted to selected gym followers.")
+
+    if post.privacy == PostPrivacyEnum.EXCEPT_FOLLOWERS:
+        is_follower = GymFollow.objects.filter(user=actor_user, gym=gym).exists()
+        if not is_follower or post.audience_users.filter(pk=actor_user.pk).exists():
+            raise PermissionDeniedError("You do not have permission to share or repost this post.")
+
+    if post.privacy in (PostPrivacyEnum.MEMBERS_ONLY, PostPrivacyEnum.GYM_MEMBERS_ONLY):
         is_member = Member.objects.filter(gym=gym).filter(
             Q(user=actor_user) | Q(email=actor_user.email)
         ).exists()
         if not is_member:
             raise PermissionDeniedError("This source post is restricted to gym members.")
 
+
+def validate_source_post_access(source_post_id, actor_user: User) -> GymPost:
+    """
+    Validates that source_post_id exists and is accessible to the requesting actor_user.
+    For repost chains, enforces the root original post's privacy while still checking
+    the direct post's lifecycle, blocklists, and age restrictions.
+    """
+    try:
+        post_uuid = uuid.UUID(str(source_post_id))
+    except (ValueError, TypeError, AttributeError):
+        raise DomainValidationError("Invalid source_post_id UUID.")
+
+    post = (
+        GymPost.objects.select_related(
+            "gym",
+            "gym__settings",
+            "author_user",
+            "author_user__profile",
+            "author_user__settings",
+            "source_post",
+            "source_post__gym",
+            "source_post__gym__settings",
+            "source_post__author_user",
+            "source_post__author_user__profile",
+            "source_post__author_user__settings",
+            "root_source_post",
+            "root_source_post__gym",
+            "root_source_post__gym__settings",
+            "root_source_post__author_user",
+            "root_source_post__author_user__profile",
+            "root_source_post__author_user__settings",
+        )
+        .prefetch_related("media_attachments", "source_post__media_attachments", "root_source_post__media_attachments")
+        .filter(id=post_uuid)
+        .first()
+    )
+    if not post:
+        raise ResourceNotFoundError("Source post not found.")
+
+    if post.is_repost:
+        _validate_single_post_access(post, actor_user, check_privacy=False)
+        root_post = post.root_source_post or post.source_post
+        if root_post is None:
+            raise ResourceNotFoundError("Source post not found.")
+        _validate_single_post_access(root_post, actor_user, check_privacy=True)
+        return post
+
+    _validate_single_post_access(post, actor_user, check_privacy=True)
     return post
 
 
@@ -212,13 +313,14 @@ def create_post(
     media_items: Optional[List[Dict[str, Any]]] = None,
     owner_type: Optional[str] = None,
     source_post_id=None,
+    follower_ids: Optional[List[Any]] = None,
 ) -> GymPost:
     """
     Atomically creates a new community post or profile repost for either a Public User or a Gym.
     Business Rules:
     - For standard posts: text is required unless media attachments are present.
     - For profile reposts (source_post_id provided): text and media attachments are optional.
-    - Enforces owner-type-specific privacy options.
+    - Enforces owner-type-specific privacy options (including follower audience lists).
     - Media attachments are validated for format and size limits.
     - Dispatches asynchronous Celery task for image/video optimization.
     """
@@ -253,16 +355,27 @@ def create_post(
         raise DomainValidationError("A post must contain either text or at least one media attachment.")
 
     resolved_privacy = normalize_post_privacy(privacy, owner_type=owner_type)
+    resolved_follower_ids = validate_post_audience_users(
+        privacy=resolved_privacy,
+        follower_ids=follower_ids,
+        owner_type=owner_type,
+        author_user=author_user,
+        gym=gym if owner_type == PostOwnerTypeEnum.GYM else None,
+    )
+    root_source_post = (source_post.root_source_post or source_post) if source_post is not None else None
 
     post = GymPost.objects.create(
         owner_type=owner_type,
         gym=gym if owner_type == PostOwnerTypeEnum.GYM else None,
         author_user=author_user,
         source_post=source_post,
+        root_source_post=root_source_post,
         is_repost=is_repost,
         content_text=text_clean or None,
         privacy=resolved_privacy,
     )
+    if resolved_follower_ids:
+        post.audience_users.set(resolved_follower_ids)
 
     if source_post is not None:
         GymPost.objects.filter(id=source_post.id).update(reposts_count=F("reposts_count") + 1)
@@ -370,6 +483,7 @@ def repost_post(
     thumbnail_url: Optional[str] = None,
     file_size_bytes: int = 0,
     duration_seconds: Optional[float] = None,
+    follower_ids: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """
     Reposts/shares an existing post (another user's/gym's post or actor's own previous post)
@@ -387,6 +501,7 @@ def repost_post(
             content_text=content_text,
             privacy=privacy,
             source_post_id=source_post_id,
+            follower_ids=follower_ids,
         )
         return {
             "target": RepostTargetEnum.PROFILE,
@@ -429,9 +544,11 @@ def update_post(
     content_text: Optional[str] = None,
     privacy: Optional[str] = None,
     media_order: Optional[List[Dict[str, Any]]] = None,
+    follower_ids: Optional[List[Any]] = None,
 ) -> GymPost:
     """
-    Updates post text, privacy (enforcing owner_type constraints), or re-arranges media attachment display order.
+    Updates post text, privacy (enforcing owner_type constraints), audience selection,
+    or re-arranges media attachment display order.
     """
     update_fields = ["updated_at"]
 
@@ -447,11 +564,29 @@ def update_post(
         post.content_text = text_clean or None
         update_fields.append("content_text")
 
+    target_privacy = post.privacy
     if privacy is not None:
-        post.privacy = normalize_post_privacy(privacy, owner_type=post.owner_type)
+        target_privacy = normalize_post_privacy(privacy, owner_type=post.owner_type)
+        post.privacy = target_privacy
         update_fields.append("privacy")
 
+    resolved_follower_ids = validate_post_audience_users(
+        privacy=target_privacy,
+        follower_ids=follower_ids,
+        owner_type=post.owner_type,
+        author_user=post.author_user,
+        gym=post.gym,
+    )
+
     post.save(update_fields=update_fields)
+
+    if resolved_follower_ids is not None:
+        post.audience_users.set(resolved_follower_ids)
+    elif privacy is not None and target_privacy not in (
+        PostPrivacyEnum.ONLY_FOLLOWERS,
+        PostPrivacyEnum.EXCEPT_FOLLOWERS,
+    ):
+        post.audience_users.clear()
 
     # Re-order media attachments if requested
     if media_order is not None:
