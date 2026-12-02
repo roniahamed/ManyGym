@@ -584,6 +584,42 @@ class SendMessageSerializer(serializers.Serializer):
 
 
 class EncryptedMessageSerializer(serializers.ModelSerializer):
+    moment_preview = serializers.SerializerMethodField()
+
+    def get_moment_preview(self, obj):
+        from django.urls import Resolver404, resolve
+        from urllib.parse import urlsplit
+        from apps.stories.selectors import list_active_stories
+        from apps.stories.rest_api.v1.serializers import StorySerializer
+
+        request = self.context.get("request")
+        if obj.is_encrypted or not request:
+            return None
+        for word in (obj.plaintext or "").split():
+            if "/api/v1/moments/" not in word and "/api/v1/stories/" not in word:
+                continue
+            try:
+                link = urlsplit(word)
+                if link.netloc and link.netloc.lower() != request.get_host().lower():
+                    continue
+                if link.scheme and link.scheme not in ("http", "https"):
+                    continue
+                route = resolve(link.path)
+            except (ValueError, Resolver404):
+                continue
+            if route.url_name not in ("moment-container-detail", "moment-gym-detail", "story-detail"):
+                continue
+            story = list_active_stories(request.user, user_id=route.kwargs.get("user_id"), gym_id=route.kwargs.get("gym_id")).filter(
+                pk=route.kwargs["story_id"]
+            ).first()
+            if story:
+                data = StorySerializer(story, context=self.context).data
+                return {key: data[key] for key in (
+                    "id", "moment_url", "container_url", "media_type", "media_url",
+                    "thumbnail_url", "caption", "expires_at",
+                )}
+        return None
+
     sender_gym_name = serializers.CharField(source="sender_gym.name", read_only=True)
     sender_user_full_name = serializers.SerializerMethodField()
     message = serializers.SerializerMethodField()
@@ -601,6 +637,7 @@ class EncryptedMessageSerializer(serializers.ModelSerializer):
             "sender_device_id",
             "is_encrypted",
             "message",
+            "moment_preview",
             "ciphertext",
             "nonce",
             "ephemeral_public_key",

@@ -849,29 +849,14 @@ class TestMomentsAndReplies:
         assert moment.replies_count == 1
         assert moment.comments_count == 1
 
-        # 2. Bob sends comment via /comments/ alias endpoint
-        reply_res2 = bob_client.post(
-            f"/api/v1/moments/{moment.id}/comments/",
-            data={"comment": "What is your target weight?"},
-            format="json",
-        )
-        assert reply_res2.status_code == status.HTTP_201_CREATED
-        assert reply_res2.json()["message"] == "What is your target weight?"
-
-        moment.refresh_from_db()
-        assert moment.replies_count == 2
-
-        # 3. Bob sends message via /message/ alias endpoint
-        reply_res3 = bob_client.post(
-            f"/api/v1/moments/{moment.id}/message/",
-            data={"text": "Let's train tomorrow at 6 PM!"},
-            format="json",
-        )
-        assert reply_res3.status_code == status.HTTP_201_CREATED
-        assert reply_res3.json()["message"] == "Let's train tomorrow at 6 PM!"
-
-        moment.refresh_from_db()
-        assert moment.replies_count == 3
+        for alias in ("comments", "message"):
+            duplicate = bob_client.post(f"/api/v1/moments/{moment.id}/{alias}/",
+                                        {"message": "Another reply"}, format="json")
+            assert duplicate.status_code == 400
+        detail = bob_client.get(f"/api/v1/moments/{moment.id}/").json()
+        assert detail["has_replied"]
+        assert detail["my_reply"] == r1_data["message"]
+        assert carol_client.get(f"/api/v1/moments/{moment.id}/").json()["my_reply"] is None
 
         # 4. Check notification generated for Alice
         from apps.notifications.models import Notification
@@ -893,20 +878,20 @@ class TestMomentsAndReplies:
         target_conv = next(c for c in alice_convs_res.json() if c["id"] == conv_id)
         assert "Replied to moment" in target_conv["last_message_preview"]
 
-        # 5. List replies: Alice (owner) sees all 3 replies
+        # 5. List replies: Alice (owner) sees the reply
         alice_replies_res = alice_client.get(f"/api/v1/moments/{moment.id}/replies/")
         assert alice_replies_res.status_code == status.HTTP_200_OK
-        assert alice_replies_res.json()["count"] == 3
+        assert alice_replies_res.json()["count"] == 1
 
         # Carol (has not replied) sees 0 replies
         carol_replies_res = carol_client.get(f"/api/v1/moments/{moment.id}/replies/")
         assert carol_replies_res.status_code == status.HTTP_200_OK
         assert carol_replies_res.json()["count"] == 0
 
-        # Bob sees his 3 replies
+        # Bob sees his reply
         bob_replies_res = bob_client.get(f"/api/v1/moments/{moment.id}/replies/")
         assert bob_replies_res.status_code == status.HTTP_200_OK
-        assert bob_replies_res.json()["count"] == 3
+        assert bob_replies_res.json()["count"] == 1
 
         # 6. Carol cannot delete Bob's reply (403)
         r1_id = r1_data["id"]
@@ -917,14 +902,9 @@ class TestMomentsAndReplies:
         bob_del = bob_client.delete(f"/api/v1/moments/{moment.id}/replies/{r1_id}/")
         assert bob_del.status_code == status.HTTP_200_OK
         moment.refresh_from_db()
-        assert moment.replies_count == 2
-
-        # 8. Alice (moment owner) can delete any reply on her moment
-        r2_id = reply_res2.json()["id"]
-        alice_del = alice_client.delete(f"/api/v1/moments/{moment.id}/replies/{r2_id}/")
-        assert alice_del.status_code == status.HTTP_200_OK
-        moment.refresh_from_db()
-        assert moment.replies_count == 1
+        assert moment.replies_count == 0
+        assert bob_client.post(f"/api/v1/moments/{moment.id}/reply/",
+                               {"message": "Retry"}, format="json").status_code == 400
 
     def test_reply_validation_errors(self, story_users):
         alice = story_users["alice"]
@@ -993,3 +973,80 @@ class TestMomentsAndReplies:
         assert summary_res.json()["total_reactions"] == 1
 
 
+
+
+@pytest.mark.django_db
+def test_shared_moment_visibility_tracks_owner_audience(story_users):
+    from types import SimpleNamespace
+    from apps.messaging.rest_api.v1.serializers import EncryptedMessageSerializer
+    from rest_framework.test import APIRequestFactory
+
+    alice, bob, carol = (story_users[name] for name in ("alice", "bob", "carol"))
+    owner, viewer = _auth_client(alice), _auth_client(bob)
+    for follower in (bob, carol):
+        UserFollow.objects.create(follower=follower, followed_user=alice)
+    first, second = [Story.objects.create(user=alice, media_url="https://cdn.example/a.jpg") for _ in range(2)]
+    container = f"/api/v1/moments/containers/{alice.pk}/"
+    link = f"{container}{second.pk}/"
+    assert [item["id"] for item in viewer.get(container).json()["moments"]] == [str(first.pk), str(second.pk)]
+    assert viewer.get(f"/api/v1/moments/containers/{bob.pk}/{second.pk}/").status_code == 404
+    request = APIRequestFactory().get("/")
+    request.user = bob
+    serializer = EncryptedMessageSerializer(context={"request": request})
+    message = SimpleNamespace(is_encrypted=False, plaintext=f"http://testserver{link}")
+    for mode, allowed in (("only_followers", True), ("except_followers", False)):
+        assert owner.put("/api/v1/moments/audience/", {"mode": mode, "follower_ids": [str(bob.pk)]},
+                         format="json").status_code == 200
+        assert (viewer.get(link).status_code == 200) == allowed
+        assert bool(viewer.get(container).json()["moments"]) == allowed
+        assert (viewer.get(f"/api/v1/stories/{second.pk}/").status_code == 200) == allowed
+        assert bool(serializer.get_moment_preview(message)) == allowed
+        assert APIClient().get(link).status_code == 404
+
+    invitations = "/api/v1/moments/collaborations/"
+    payload = {"recipient_id": str(bob.pk), "moment_id": str(second.pk)}
+    assert owner.post(invitations, payload, format="json").status_code == 201
+    assert owner.post(invitations, payload, format="json").status_code == 200
+    assert viewer.get(invitations).json()[0]["sender_id"] == str(alice.pk)
+    assert viewer.get(link).status_code == 404
+    assert _auth_client(carol).get(invitations).json() == []
+
+
+@pytest.mark.django_db
+def test_gym_profile_container_audience_and_collaborations(story_users):
+    from types import SimpleNamespace
+    from rest_framework.test import APIRequestFactory
+    from apps.messaging.rest_api.v1.serializers import EncryptedMessageSerializer
+
+    gym, owner, bob = (story_users[key] for key in ("gym", "gym_owner", "bob"))
+    manager = _auth_client(owner, context_type=TokenContextType.GYM, gym=gym)
+    viewer = _auth_client(bob)
+    personal = _auth_client(owner)
+    gym_moment = Story.objects.create(user=owner, gym=gym, owner_type="gym", media_url="/gym.jpg")
+    personal_moment = Story.objects.create(user=bob, media_url="/user.jpg")
+    container = f"/api/v1/moments/containers/gyms/{gym.pk}/"
+    link = f"{container}{gym_moment.pk}/"
+    existing = viewer.get(container).json()["moments"]
+    assert [m["id"] for m in existing] == [str(gym_moment.pk)]
+    assert existing[0]["moment_url"].endswith(link)
+    GymFollow.objects.get_or_create(user=bob, gym=gym)
+    request = APIRequestFactory().get("/")
+    request.user = bob
+    preview = EncryptedMessageSerializer(context={"request": request})
+    msg = SimpleNamespace(is_encrypted=False, plaintext=link)
+    audience = "/api/v1/moments/audience/"
+    for mode, selected, visible in (("everyone", [], True), ("followers", [], True),
+                                    ("only_followers", [str(bob.pk)], True), ("except_followers", [str(bob.pk)], False)):
+        assert manager.put(audience, {"mode": mode, "follower_ids": selected}, format="json").status_code == 200
+        assert (viewer.get(link).status_code == 200) == visible
+        assert (viewer.get(f"/api/v1/stories/{gym_moment.pk}/").status_code == 200) == visible
+        assert bool(preview.get_moment_preview(msg)) == visible
+        assert (APIClient().get(link).status_code == 200) == (mode == "everyone")
+    assert personal.get(audience).json()["mode"] == "everyone"
+    assert viewer.get(container + str(personal_moment.pk) + "/").status_code == 404
+    invites = "/api/v1/moments/collaborations/"
+    assert manager.post(invites, {"moment_id": str(gym_moment.pk), "recipient_id": str(bob.pk)}, format="json").status_code == 201
+    assert viewer.post(invites, {"moment_id": str(personal_moment.pk), "recipient_type": "gym",
+                                 "recipient_id": str(gym.pk)}, format="json").status_code == 201
+    assert {row["sender_type"] for row in manager.get(invites).json()} == {"gym", "user"}
+    assert personal.get(invites).json() == []

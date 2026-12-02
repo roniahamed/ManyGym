@@ -1,6 +1,6 @@
 import uuid
 from typing import Any, Dict, List, Optional, Set
-from django.db.models import BooleanField, Exists, OuterRef, Q, QuerySet, Value
+from django.db.models import BooleanField, Subquery, Exists, OuterRef, Q, QuerySet, Value
 from django.utils import timezone
 
 from apps.access_control.models import GymStaffAssignment
@@ -101,6 +101,8 @@ def _build_base_stories_queryset(requesting_user: Optional[User] = None) -> Quer
     )
     if requesting_user and getattr(requesting_user, "is_authenticated", False):
         qs = qs.annotate(
+            has_replied=Exists(Story.replied_users.through.objects.filter(story_id=OuterRef("pk"), user_id=requesting_user.pk)),
+            my_reply=Subquery(StoryReply.objects.filter(story_id=OuterRef("pk"), user=requesting_user).order_by("created_at", "pk").values("message")[:1]),
             has_viewed=Exists(
                 StoryView.objects.filter(story=OuterRef("pk"), viewer_user=requesting_user)
             )
@@ -147,6 +149,29 @@ def _apply_optional_story_filters(
     return qs
 
 
+def moment_audience_filter(viewer, gym=False):
+    from apps.stories.models import MomentAudience
+    mode = MomentAudience.Mode
+    relation = "gym__moment_audience" if gym else "user__moment_audience"
+    mode_field = f"{relation}__mode"
+    public = Q(**{f"{relation}__isnull": True}) | Q(**{mode_field: mode.EVERYONE})
+    if not viewer or not viewer.is_authenticated:
+        return public
+    if gym:
+        audiences = MomentAudience.objects.filter(gym_id=OuterRef("gym_id"))
+        following = GymFollow.objects.filter(user=viewer, gym_id=OuterRef("gym_id"))
+    else:
+        public |= Q(user=viewer)
+        audiences = MomentAudience.objects.filter(owner_id=OuterRef("user_id"))
+        following = UserFollow.objects.filter(follower=viewer, followed_user_id=OuterRef("user_id"))
+    selected = Exists(audiences.filter(selected=viewer))
+    return public | (Exists(following) & (
+        Q(**{mode_field: mode.FOLLOWERS})
+        | (Q(**{mode_field: mode.EXCEPT}) & ~selected)
+        | (Q(**{mode_field: mode.ONLY}) & selected)
+    ))
+
+
 def list_active_stories(
     requesting_user: Optional[User] = None,
     owner_type: Optional[str] = None,
@@ -169,6 +194,7 @@ def list_active_stories(
         .exclude(gym__settings__is_deleted=True)
     )
 
+    qs = qs.filter(Q(owner_type=StoryOwnerTypeEnum.GYM) | moment_audience_filter(requesting_user))
     canonical_feed_type = normalize_feed_type(feed_type)
 
     user_not_private_q = Q(user__profile__isnull=True) | Q(user__profile__is_private=False)
@@ -193,7 +219,7 @@ def list_active_stories(
             & gym_active_filter
             & (Q(gym__settings__isnull=True) | ~Q(gym__settings__posts_age_restriction__in=excluded_policies))
         )
-        qs = qs.filter(user_public_q | gym_public_q)
+        qs = qs.filter(user_public_q | (gym_public_q & moment_audience_filter(requesting_user, gym=True)))
         qs = _apply_optional_story_filters(
             qs,
             owner_type=owner_type,
@@ -264,9 +290,7 @@ def list_active_stories(
         | user_public_q
         | user_followers_q
         | gym_staff_q
-        | gym_public_q
-        | gym_followers_q
-        | gym_members_q
+        | ((gym_public_q | gym_followers_q | gym_members_q) & moment_audience_filter(requesting_user, gym=True))
     )
 
     if canonical_feed_type == FeedTypeEnum.FOLLOWED:
@@ -438,6 +462,8 @@ def get_story_detail(
             if is_blocked:
                 raise PermissionDeniedError("You cannot view this user's story.")
 
+        if not Story.objects.filter(moment_audience_filter(requesting_user), pk=story.pk).exists():
+            raise PermissionDeniedError("This moment is restricted to its audience.")
         if story.privacy == StoryPrivacyEnum.PRIVATE:
             raise PermissionDeniedError("This story is private.")
 
@@ -479,6 +505,9 @@ def get_story_detail(
 
     if is_staff_or_owner:
         return story
+
+    if not Story.objects.filter(moment_audience_filter(requesting_user, gym=True), pk=story.pk).exists():
+        raise PermissionDeniedError("This moment is restricted to its gym audience.")
 
     is_member = (
         is_authenticated

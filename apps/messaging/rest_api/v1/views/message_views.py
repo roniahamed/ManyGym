@@ -75,7 +75,7 @@ class ConversationMessagesView(APIView):
             order=order,
             pin_session_active=pin_session_active,
         )
-        serializer = EncryptedMessageSerializer(messages, many=True)
+        serializer = EncryptedMessageSerializer(messages, many=True, context={"request": request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
     @extend_schema(
@@ -123,7 +123,7 @@ class ConversationMessagesView(APIView):
             plaintext=data.get("message") or data.get("plaintext") or "",
         )
 
-        out_serializer = EncryptedMessageSerializer(msg)
+        out_serializer = EncryptedMessageSerializer(msg, context={"request": request})
         return Response(out_serializer.data, status=status.HTTP_201_CREATED)
 
 
@@ -188,7 +188,7 @@ class ChatHistorySearchView(APIView):
                     **block_ctx,
                 },
             ).data
-            matches_data = EncryptedMessageSerializer(entry["matches"], many=True).data
+            matches_data = EncryptedMessageSerializer(entry["matches"], many=True, context={"request": request}).data
             serialized_groups.append(
                 {
                     "conversation": conv_data,

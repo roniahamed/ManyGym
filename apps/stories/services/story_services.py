@@ -537,6 +537,7 @@ def create_story_reply(
     if not user or not getattr(user, "is_authenticated", False):
         raise PermissionDeniedError("Authentication is required to reply to a moment.")
 
+    story = Story.objects.select_for_update().get(pk=story.pk)
     if story.is_expired:
         raise DomainValidationError("Cannot reply to an expired moment.")
 
@@ -552,6 +553,10 @@ def create_story_reply(
     # Validate viewer access to story
     from apps.stories.selectors.story_selectors import get_story_detail
     get_story_detail(story.id, requesting_user=user, for_management=False)
+
+    if story.replied_users.filter(pk=user.pk).exists():
+        raise DomainValidationError("You already replied to this moment.")
+    story.replied_users.add(user)
 
     # Resolve linked conversation and dispatch chat message if messaging module is active
     conversation_id = None

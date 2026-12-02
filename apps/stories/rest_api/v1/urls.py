@@ -14,7 +14,15 @@ from apps.reactions.rest_api.v1.views import (
     StoryReactionSummaryView,
 )
 
+from apps.stories.rest_api.v1.views.container_views import AudienceView, CollaborationView, ContainerView
+
 urlpatterns = [
+    path("containers/<uuid:user_id>/", ContainerView.as_view(), name="moment-container"),
+    path("containers/<uuid:user_id>/<uuid:story_id>/", ContainerView.as_view(), name="moment-container-detail"),
+    path("containers/gyms/<uuid:gym_id>/", ContainerView.as_view(), name="moment-gym-container"),
+    path("containers/gyms/<uuid:gym_id>/<uuid:story_id>/", ContainerView.as_view(), name="moment-gym-detail"),
+    path("audience/", AudienceView.as_view(), name="moment-audience"),
+    path("collaborations/", CollaborationView.as_view(), name="moment-collaborations"),
     path("", StoryListCreateView.as_view(), name="story-list-create"),
     path("tray/", StoryTrayView.as_view(), name="story-tray"),
     path("my/", MyStoriesView.as_view(), name="story-my-list"),

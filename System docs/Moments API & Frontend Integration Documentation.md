@@ -291,3 +291,31 @@ When an authenticated user watches an active Moment, display a bottom interactio
 - **GET** `/api/v1/moments/{moment_id}/viewers/`
 - **Auth:** Required (Moment owner or authorized gym manager only)
 - **Response `200 OK`:** Paginated viewer users.
+
+## Personal and Gym Moment containers, audience and sharing
+
+Each Moment includes an absolute `container_url` and `moment_url`. Opening
+`GET /api/v1/moments/containers/{user_id}/` returns `moments` in playback order,
+oldest first. Gym profiles use `GET /api/v1/moments/containers/gyms/{gym_id}/`. Opening `{container_url}{moment_id}/` resolves one Moment. Both
+endpoints return active Moments visible to the current viewer. The owner's
+existing `my/` endpoint supports archive and expiry filters.
+
+Use `GET` or `PUT /api/v1/moments/audience/` for the active profile’s audience. A gym-context token selects the gym. Its owner or staff with Moment management permission can manage its settings.
+Send `mode` as `everyone`, `followers`, `except_followers` or `only_followers`.
+For the last two modes, send `follower_ids` as an array of current follower
+UUIDs. PUT replaces the selection. Changes apply to existing Moments from that profile. Personal audiences use user follows and gym audiences use gym follows. Individual Moment privacy, private profiles and blocks still apply.
+
+A viewer can send one reply per Moment across the reply, comments and message
+aliases. Read `has_replied` and `my_reply` when opening the Moment. After a reply
+is deleted, the text becomes null and the one-reply limit still applies.
+
+Plaintext chat message responses include `moment_preview` for visible local
+Moment links. For encrypted messages, resolve the Moment link after local
+decryption with the reader's credentials. Refresh the preview on reopen to
+respect expiry and audience changes.
+
+Use `POST /api/v1/moments/collaborations/` with `moment_id` and `recipient_id`
+to invite a user to an active Moment from the current profile. To invite a gym, also send `recipient_type: "gym"` with the gym UUID as `recipient_id`. Repeating the invitation returns
+its existing ID. GET on the same endpoint lists sent and received invitations
+for the current profile with `sender_type`, `sender_id`, `recipient_type`, `recipient_id`, `moment_id`, and `created_at`. Viewing a linked
+Moment uses the recipient's current audience permissions.

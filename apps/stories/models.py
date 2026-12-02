@@ -96,6 +96,8 @@ class Story(OptimizedMediaMixin, models.Model):
         help_text="Public user: public/followers/private; Gym: public/followers/members_only/private.",
     )
 
+    replied_users = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="+", blank=True)
+
     # Lifecycle & Engagement counters
     published_at = models.DateTimeField(default=timezone.now, db_index=True)
     expires_at = models.DateTimeField(db_index=True)
@@ -260,3 +262,40 @@ MomentView = StoryView
 MomentReply = StoryReply
 
 
+
+class MomentAudience(models.Model):
+    class Mode(models.TextChoices):
+        EVERYONE = "everyone"
+        FOLLOWERS = "followers"
+        EXCEPT = "except_followers"
+        ONLY = "only_followers"
+
+    owner = models.OneToOneField(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE, related_name="moment_audience")
+    gym = models.OneToOneField("gyms.Gym", null=True, on_delete=models.CASCADE, related_name="moment_audience")
+    mode = models.CharField(max_length=20, choices=Mode.choices, default=Mode.EVERYONE)
+    selected = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="selected_moment_audiences", blank=True)
+
+
+    class Meta:
+        constraints = [models.CheckConstraint(
+            condition=models.Q(owner__isnull=False, gym__isnull=True) | models.Q(owner__isnull=True, gym__isnull=False),
+            name="moment_audience_one_owner",
+        )]
+
+
+class MomentCollaboration(models.Model):
+    story = models.ForeignKey(Story, on_delete=models.CASCADE, related_name="collaboration_requests")
+    recipient = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.CASCADE)
+    recipient_gym = models.ForeignKey("gyms.Gym", null=True, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["story", "recipient"], name="unique_moment_invitation"),
+            models.UniqueConstraint(fields=["story", "recipient_gym"], name="unique_moment_gym_invitation"),
+            models.CheckConstraint(
+                condition=models.Q(recipient__isnull=False, recipient_gym__isnull=True)
+                | models.Q(recipient__isnull=True, recipient_gym__isnull=False),
+                name="moment_invite_one_recipient",
+            ),
+        ]

@@ -204,6 +204,20 @@ class StorySourcePostSummarySerializer(serializers.ModelSerializer):
 
 
 class StorySerializer(serializers.ModelSerializer):
+    container_url = serializers.SerializerMethodField()
+    moment_url = serializers.SerializerMethodField()
+    my_reply = serializers.CharField(read_only=True, default=None)
+    has_replied = serializers.BooleanField(read_only=True, default=False)
+
+    def get_container_url(self, obj):
+        if obj.owner_type == StoryOwnerTypeEnum.USER:
+            return _resolve_url(self.context.get("request"), f"/api/v1/moments/containers/{obj.user_id}/")
+        return _resolve_url(self.context.get("request"), f"/api/v1/moments/containers/gyms/{obj.gym_id}/")
+
+    def get_moment_url(self, obj):
+        container = self.get_container_url(obj)
+        return f"{container}{obj.pk}/"
+
     owner_type = serializers.CharField(read_only=True)
     user_id = serializers.UUIDField(read_only=True)
     user_name = serializers.SerializerMethodField()
@@ -227,6 +241,7 @@ class StorySerializer(serializers.ModelSerializer):
     class Meta:
         model = Story
         fields = [
+            "container_url", "moment_url", "my_reply", "has_replied",
             "id",
             "owner_type",
             "user_id",
@@ -291,6 +306,13 @@ class StorySerializer(serializers.ModelSerializer):
 
 
 class StoryTrayBucketSerializer(serializers.Serializer):
+    container_url = serializers.SerializerMethodField()
+
+    def get_container_url(self, bucket):
+        if bucket["owner_type"] == StoryOwnerTypeEnum.USER:
+            return _resolve_url(self.context.get("request"), f"/api/v1/moments/containers/{bucket['owner_id']}/")
+        return _resolve_url(self.context.get("request"), f"/api/v1/moments/containers/gyms/{bucket['owner_id']}/")
+
     owner_type = serializers.ChoiceField(choices=StoryOwnerTypeEnum.choices)
     owner_id = serializers.UUIDField()
     owner_name = serializers.CharField()
