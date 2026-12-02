@@ -47,9 +47,10 @@
    - Do not create a dedicated page.
    - Open an offcanvas or modal from the messaging inbox / "New Message" button and call `GET /api/v1/messaging/people/search/`.
    - Results are strictly scoped to the user's **Follows + Followers**.
-2. **Messenger-Style 5-Digit Pin Code Flow (7-Day Session):**
+2. **Messenger-Style 5-Digit Pin Code Flow (30-Day Session):**
    - **First Device / Setup (Set Once):** Prompt the user to set a 5-digit numeric Pin Code (`"pin_length": 5`) via `POST /api/v1/messaging/keys/backup/` using `"pin_code"`. A Pin Code can be set only once; subsequent setup calls return `409 Conflict`.
-   - **7-Day Pin Code Session & Pending Messages:** Check `GET /api/v1/messaging/keys/backup/status/`. If `has_pin_code` is `true` and `pin_session_active` is `false` (`pin_required: true`), hide all E2EE message history and new incoming messages (`GET /messages/` returns `[]` and conversations show `pin_locked: true`). Incoming messages are automatically backed up on the server. Prompt for the 5-digit Pin Code and call `POST /api/v1/messaging/keys/backup/verify-pin/` (or `/restore/`) to activate a 7-day session for the device/token — all pending incoming messages and history immediately appear.
+   - **30-Day Pin Code Session & Pending Messages:** Check `GET /api/v1/messaging/keys/backup/status/`. If `has_pin_code` is `true` and `pin_session_active` is `false` (`pin_required: true`), hide all E2EE message history and new incoming messages (`GET /messages/` returns `[]` and conversations show `pin_locked: true`). Incoming messages are automatically backed up on the server. Prompt for the 5-digit Pin Code and call `POST /api/v1/messaging/keys/backup/verify-pin/` (or `/restore/`) to activate a 30-day session for the device/token — all pending incoming messages and history immediately appear.
+   - Use the same installation-specific device ID for status, verification, history requests, and the WebSocket. After verification, list conversations with `container=all` and sync each conversation from its first page on a new installation. Request messages in ascending order, then pass the last message UUID as `after` until a page is empty. Deduplicate overlapping live events by message ID.
    - **Forgot Pin Code (Mail OTP Reset):** Call `POST /api/v1/messaging/keys/backup/forgot-pin/` to send a 6-digit Mail OTP, optionally verify with `POST /api/v1/messaging/keys/backup/verify-reset-otp/`, and reset via `POST /api/v1/messaging/keys/backup/reset-pin/`.
    - **Message History Sync:** Fetch conversations via `GET /api/v1/messaging/conversations/?container=inbox|archived|spam|requests` and paginate stored messages via `GET /api/v1/messaging/conversations/{conversation_id}/messages/` using `order=desc` and `before`/`after` cursors, decrypting locally with the restored keys.
 3. **Browser Tab & Message Menu Badge (`Manygym (N)`):**
@@ -229,16 +230,16 @@
 
 ---
 
-## 4. Messenger-Style 5-Digit Pin Code Backup, 7-Day Session & Forgot Pin Code (Personal Profile Only)
+## 4. Messenger-Style 5-Digit Pin Code Backup, 30-Day Session & Forgot Pin Code (Personal Profile Only)
 
 - **Personal Profiles (`user_to_user`)** use End-to-End Encryption with a 5-digit numeric **Pin Code** (`UserE2EEBackup`), settable **only once** (`409 Conflict` if already configured).
-- **7-Day Session Lifetime:** Once activated, the Pin Code session lasts **7 days** per `device_id`/token. Until activated (or after 7 days), E2EE personal messages (history and pending incoming messages) are withheld while the server continues to back up incoming messages automatically.
+- **30-Day Session Lifetime:** Once activated, the Pin Code session lasts **30 days** per `device_id`/token. Until activated (or after 30 days), E2EE personal messages (history and pending incoming messages) are withheld while the server continues to back up incoming messages automatically.
 - **Forgot Pin Code (Mail OTP):**
   - `POST /api/v1/messaging/keys/backup/forgot-pin/` — sends a 6-digit Mail OTP to the user's email.
   - `POST /api/v1/messaging/keys/backup/verify-reset-otp/` — validates `{ "otp_code": "123456" }`.
-  - `POST /api/v1/messaging/keys/backup/reset-pin/` — validates `{ "otp_code": "123456", "new_pin_code": "67890" }`, resets the Pin Code, invalidates old sessions, and starts a new 7-day session.
+  - `POST /api/v1/messaging/keys/backup/reset-pin/` — validates `{ "otp_code": "123456", "new_pin_code": "67890" }`, resets the Pin Code, invalidates old sessions, and starts a new 30-day session.
 - **Change Pin Code (`POST /api/v1/messaging/keys/backup/change-code/`):** Disabled (`400 Bad Request`) because Pin Code can only be set once and is reset via Mail OTP.
-- **Verify Pin Code (`POST /api/v1/messaging/keys/backup/verify-pin/` or `/restore/`):** Accepts `"pin_code"` (or backward-compatible `"recovery_code"` alias) or `"auth_proof"`, activates the 7-day session, and unlocks all pending messages.
+- **Verify Pin Code (`POST /api/v1/messaging/keys/backup/verify-pin/` or `/restore/`):** Accepts `"pin_code"` (or backward-compatible `"recovery_code"` alias) or `"auth_proof"`, activates the 30-day session, and unlocks all pending messages.
 - **Gym Profiles (`user_to_gym`, `gym_to_gym`)** do **not** require End-to-End Encryption or Pin Codes. Authorized Gym owners and staff access Gym chat history directly from any device using standard `message` payloads. Passing `gym_id` / `X-Gym-Context` to `/keys/backup/*` returns `400 Bad Request`.
 
 ### 4.1. Get E2EE Backup Status

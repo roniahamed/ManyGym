@@ -179,7 +179,7 @@ def assert_can_access_conversation(user, conversation, gym_context: Optional[Gym
     conv_type = conversation.conversation_type
 
     if conv_type == ConversationTypeEnum.USER_TO_USER:
-        if user.id not in (conversation.user_a_id, conversation.user_b_id):
+        if gym_context or user.id not in (conversation.user_a_id, conversation.user_b_id):
             raise PermissionDeniedError("You are not a participant in this conversation.")
         return True
 

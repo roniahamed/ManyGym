@@ -33,7 +33,7 @@ from common.security import hash_otp
 
 
 LOCKOUT_MINUTES = 30
-PIN_SESSION_LIFETIME_DAYS = 7
+PIN_SESSION_LIFETIME_DAYS = 30
 ALLOWED_KDF_ALGORITHMS = {"pbkdf2_sha256", "argon2id"}
 ALLOWED_CIPHER_ALGORITHMS = {"chacha20_poly1305", "aes_256_gcm"}
 
@@ -54,7 +54,7 @@ def resolve_pin_session_key(
     raw_token: str = "",
 ) -> Tuple[str, str]:
     """
-    Resolves (session_key, resolved_device_id) for 7-day Pin Code session tracking.
+    Resolves (session_key, resolved_device_id) for 30-day Pin Code session tracking.
     Priority: explicit device_id -> header X-Device-Id -> query/body device_id -> JWT device_id claim -> token hash.
     """
     resolved_device_id = (device_id or "").strip()
@@ -106,20 +106,17 @@ def get_active_pin_session(
     session_key: str = "default",
     raw_token: str = "",
 ) -> Optional[UserPinSession]:
-    """Returns an active non-expired 7-day UserPinSession for the given session_key or token."""
+    """Returns an active non-expired 30-day UserPinSession for the given session_key or token."""
     now = timezone.now()
-    keys = [session_key] if session_key else []
-    if (not session_key or session_key == "default") and raw_token:
-        tok_key = f"token:{hash_token_string(raw_token)}"
-        if tok_key not in keys:
-            keys.append(tok_key)
-    if not keys:
-        keys = ["default"]
+    if session_key == "default" and raw_token:
+        session_key, _ = resolve_pin_session_key(raw_token=raw_token)
+    if not session_key or session_key == "default":
+        return None
 
     return (
         UserPinSession.objects.filter(
             user=user,
-            session_key__in=keys,
+            session_key=session_key,
             is_active=True,
             expires_at__gt=now,
         )
@@ -138,7 +135,7 @@ def is_pin_session_active(
     """
     Returns True if:
     - The user has not configured a Pin Code yet, OR
-    - The current device_id/token has an active non-expired (7-day) Pin Code session.
+    - The current device_id/token has an active non-expired (30-day) Pin Code session.
     """
     if not user or not getattr(user, "is_authenticated", False):
         return True
@@ -150,20 +147,12 @@ def is_pin_session_active(
     if session_key is None:
         session_key, _ = resolve_pin_session_key(request=request, device_id=device_id, raw_token=eff_raw_token)
 
-    keys_to_check = [session_key]
-    if session_key == "default" and eff_raw_token:
-        tok_key = f"token:{hash_token_string(eff_raw_token)}"
-        if tok_key not in keys_to_check:
-            keys_to_check.append(tok_key)
-
-    now_ts = timezone.now().timestamp()
-    for key in keys_to_check:
-        c_key = f"e2ee_pin_sess:{user.id}:{key}"
-        cached_exp = cache.get(c_key)
-        if cached_exp is not None:
-            if float(cached_exp) > now_ts:
-                return True
-            continue
+    if session_key == "default":
+        return False
+    cache_key = f"e2ee_pin_sess:{user.id}:{session_key}"
+    cached_exp = cache.get(cache_key)
+    if cached_exp is not None:
+        return float(cached_exp) > timezone.now().timestamp()
 
     session = get_active_pin_session(user, session_key=session_key, raw_token=eff_raw_token)
     if session:
@@ -171,8 +160,6 @@ def is_pin_session_active(
         cache.set(f"e2ee_pin_sess:{user.id}:{session.session_key}", session.expires_at.timestamp(), timeout=ttl)
         return True
 
-    for key in keys_to_check:
-        cache.set(f"e2ee_pin_sess:{user.id}:{key}", 0.0, timeout=60)
     return False
 
 
@@ -182,39 +169,29 @@ def activate_pin_session(
     device_id: str = "",
     raw_token: str = "",
 ) -> UserPinSession:
-    """Activates (or refreshes) a 7-day Pin Code session for the user's device and/or token."""
+    """Activates (or refreshes) a 30-day Pin Code session for the user's device and/or token."""
     now = timezone.now()
     expires_at = now + timedelta(days=PIN_SESSION_LIFETIME_DAYS)
     clean_dev = (device_id or "").strip()[:100]
 
-    keys_to_activate = []
     if clean_dev:
-        keys_to_activate.append(f"device:{clean_dev}")
-    if raw_token:
-        tok_key = f"token:{hash_token_string(raw_token)}"
-        if tok_key not in keys_to_activate:
-            keys_to_activate.append(tok_key)
-    if session_key and session_key not in keys_to_activate:
-        keys_to_activate.append(session_key)
-    if not keys_to_activate:
-        keys_to_activate.append("default")
+        session_key = f"device:{clean_dev}"
+    elif raw_token and session_key == "default":
+        session_key = f"token:{hash_token_string(raw_token)}"
 
-    primary_session = None
-    for key in keys_to_activate:
-        sess, _ = UserPinSession.objects.update_or_create(
-            user=user,
-            session_key=key,
-            defaults={
-                "device_id": clean_dev,
-                "activated_at": now,
-                "expires_at": expires_at,
-                "is_active": True,
-            },
-        )
-        if primary_session is None:
-            primary_session = sess
-
-    return primary_session
+    if session_key == "default":
+        raise DomainValidationError("A device ID is required to activate the PIN session.")
+    session, _ = UserPinSession.objects.update_or_create(
+        user=user,
+        session_key=session_key,
+        defaults={
+            "device_id": clean_dev,
+            "activated_at": now,
+            "expires_at": expires_at,
+            "is_active": True,
+        },
+    )
+    return session
 
 
 def _build_encrypted_bundle_from_pin(
@@ -290,7 +267,7 @@ def set_user_e2ee_backup(
     """
     Sets a Personal profile's 5-digit Pin Code / E2EE key backup.
     Enforces 'Pin Code can be set only once': once configured, subsequent calls raise ResourceConflictError.
-    Also activates a 7-day Pin Code session for the setting device/token.
+    Also activates a 30-day Pin Code session for the setting device/token.
     """
     if kdf_algorithm not in ALLOWED_KDF_ALGORITHMS:
         raise DomainValidationError(f"Unsupported kdf_algorithm '{kdf_algorithm}'.")
@@ -450,7 +427,7 @@ def restore_user_e2ee_backup(
 ) -> Dict[str, Any]:
     """
     Verifies the user's 5-digit Pin Code (or client auth_proof), enforces attempt lockouts,
-    activates a 7-day Pin Code session for the current device/token, unlocks pending incoming
+    activates a 30-day Pin Code session for the current device/token, unlocks pending incoming
     messages, returns the encrypted backup bundle (plus decrypted keys when pin_code is supplied),
     and optionally registers the device.
     """
@@ -487,7 +464,7 @@ def restore_user_e2ee_backup(
                 backup,
                 "Invalid 5-digit Pin Code / E2EE backup secret.",
             )
-    elif success is False:
+    elif success is False or not effective_pin:
         _record_failed_attempt_and_raise(
             backup,
             "E2EE backup decryption failed on client.",
@@ -688,7 +665,7 @@ def reset_pin_code_with_otp(
 ) -> Dict[str, Any]:
     """
     Resets the user's Pin Code after verifying the Mail OTP, invalidates prior PIN sessions,
-    and activates a fresh 7-day PIN session for the current device/token.
+    and activates a fresh 30-day PIN session for the current device/token.
     """
     if kdf_algorithm not in ALLOWED_KDF_ALGORITHMS:
         raise DomainValidationError(f"Unsupported kdf_algorithm '{kdf_algorithm}'.")

@@ -870,7 +870,7 @@ class TestMomentsAndReplies:
         alice_msg_res = alice_client.get(f"/api/v1/messaging/conversations/{conv_id}/messages/")
         assert alice_msg_res.status_code == status.HTTP_200_OK
         assert len(alice_msg_res.json()) >= 1
-        assert any(m["nonce"] == "moment_reply" for m in alice_msg_res.json())
+        assert any(m["nonce"] == "moment_reply" and m["message"] == r1_data["message"] for m in alice_msg_res.json())
 
         # Check conversation list preview in chat inbox
         alice_convs_res = alice_client.get("/api/v1/messaging/conversations/")

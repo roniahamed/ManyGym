@@ -487,8 +487,8 @@ class MessageSearchToken(TimeStampedModel):
 
 class UserPinSession(TimeStampedModel):
     """
-    Tracks active 7-day E2EE Pin Code verification sessions per user and device/token.
-    Until a Pin Code session is activated (or after 7 days), E2EE personal messages are withheld.
+    Tracks active 30-day E2EE Pin Code verification sessions per user and device/token.
+    Until a Pin Code session is activated (or after 30 days), E2EE personal messages are withheld.
     """
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(

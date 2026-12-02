@@ -69,7 +69,7 @@ def users_pair(db):
 
 @pytest.mark.django_db
 class TestPinCodeSetOnceSessionAndOtpReset:
-    """Tests Pin Code set-once enforcement, 7-day session gating, pending backup, and Mail OTP reset."""
+    """Tests Pin Code set-once enforcement, 30-day session gating, pending backup, and Mail OTP reset."""
 
     def test_pin_code_set_once_and_forgot_pin_mail_otp_reset(
         self, users_pair, settings, django_capture_on_commit_callbacks
@@ -87,7 +87,7 @@ class TestPinCodeSetOnceSessionAndOtpReset:
         )
         assert res_set.status_code == status.HTTP_200_OK
         assert res_set.data["pin_session_active"] is True
-        assert res_set.data["pin_session_lifetime_days"] == 7
+        assert res_set.data["pin_session_lifetime_days"] == 30
 
         # 2. Setting Pin Code a second time is rejected (can be set only once)
         res_dup = client_dev1.post(
@@ -167,7 +167,7 @@ class TestPinCodeSetOnceSessionAndOtpReset:
         assert client_dev1.post("/api/v1/messaging/keys/backup/verify-pin/", {"pin_code": "12345"}, format="json").status_code == 403
         assert client_dev1.post("/api/v1/messaging/keys/backup/verify-pin/", {"pin_code": "67890"}, format="json").status_code == 200
 
-    def test_7_day_session_hides_messages_until_pin_activated_then_delivers_pending(self, users_pair):
+    def test_30_day_session_hides_messages_until_pin_activated_then_delivers_pending(self, users_pair):
         alice, bob, _ = users_pair
         UserFollow.objects.create(follower=alice, followed_user=bob)
         UserFollow.objects.create(follower=bob, followed_user=alice)
@@ -221,8 +221,9 @@ class TestPinCodeSetOnceSessionAndOtpReset:
         assert badge_unlocked.data["browser_tab_title"] == "Manygym (1)"
         assert badge_unlocked.data["pin_locked"] is False
 
-        # Simulate 7 days passing -> session expires -> messages hidden again until PIN re-activated
+        # Simulate 30 days passing -> session expires -> messages hidden again until PIN re-activated
         sess_laptop = UserPinSession.objects.get(user=bob, session_key="device:bob-laptop")
+        assert sess_laptop.expires_at - sess_laptop.activated_at == timedelta(days=30)
         sess_laptop.expires_at = timezone.now() - timedelta(minutes=1)
         sess_laptop.save()
         # Send another pending message while expired
@@ -237,6 +238,14 @@ class TestPinCodeSetOnceSessionAndOtpReset:
         bob_dev2.post("/api/v1/messaging/keys/backup/verify-pin/", {"pin_code": "24680"}, format="json")
         msgs_after_reactivate = bob_dev2.get(f"/api/v1/messaging/conversations/{conv.id}/messages/")
         assert len(msgs_after_reactivate.data) == 2
+
+        # A page boundary can fall between two messages with the same timestamp.
+        EncryptedMessage.objects.filter(conversation=conv).update(sent_at=timezone.now())
+        history_url = f"/api/v1/messaging/conversations/{conv.id}/messages/"
+        first = bob_dev2.get(history_url, {"limit": 1}).data[0]
+        following = bob_dev2.get(history_url, {"after": first["id"]}).data
+        assert {row["id"] for row in [first, *following]} == {row["id"] for row in msgs_after_reactivate.data}
+        assert len(following) == 1
 
 
 @pytest.mark.django_db

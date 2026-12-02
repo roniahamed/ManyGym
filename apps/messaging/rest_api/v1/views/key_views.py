@@ -190,14 +190,14 @@ class GymPublicKeyBundleView(APIView):
 class UserE2EEBackupStatusView(APIView):
     """
     Returns whether the Personal user has a 5-digit Pin Code E2EE backup configured,
-    along with 7-day session status, KDF parameters, and brute-force lockout status.
+    along with 30-day session status, KDF parameters, and brute-force lockout status.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
         summary="Get Personal E2EE Pin Code Status",
-        description="Checks whether a 5-digit Pin Code E2EE backup exists and whether the 7-day Pin Code session is active.",
+        description="Checks whether a 5-digit Pin Code E2EE backup exists and whether the 30-day Pin Code session is active.",
         responses={200: OpenApiResponse(description="Pin Code status retrieved.")},
     )
     def get(self, request):
@@ -321,15 +321,15 @@ class UserE2EEBackupView(APIView):
 
 class UserE2EEBackupRestoreView(APIView):
     """
-    Verifies the Personal user's 5-digit Pin Code (or auth_proof), activates a 7-day Pin Code session,
+    Verifies the Personal user's 5-digit Pin Code (or auth_proof), activates a 30-day Pin Code session,
     unlocks all pending incoming messages, and returns restored E2EE keys.
     """
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["Messaging"],
-        summary="Verify Pin Code / Restore E2EE Backup (7-Day Session)",
-        description="Verifies Pin Code / proof, activates a 7-day session for this device/token, and returns restored keys.",
+        summary="Verify Pin Code / Restore E2EE Backup (30-Day Session)",
+        description="Verifies Pin Code / proof, activates a 30-day session for this device/token, and returns restored keys.",
         request=UserE2EEBackupRestoreSerializer,
         responses={200: OpenApiResponse(description="Pin Code verified and backup restored successfully.")},
     )
@@ -480,7 +480,7 @@ class UserPinCodeVerifyResetOTPView(APIView):
 
 class UserPinCodeResetView(APIView):
     """
-    Resets the user's 5-digit Pin Code after verifying Mail OTP, and starts a new 7-day session.
+    Resets the user's 5-digit Pin Code after verifying Mail OTP, and starts a new 30-day session.
     """
     permission_classes = [IsAuthenticated]
 

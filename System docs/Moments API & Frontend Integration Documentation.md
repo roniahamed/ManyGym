@@ -543,7 +543,7 @@ Gym-sent messages additionally include `sender_gym_id` and `sender_gym_name` whe
 }
 ```
 
-**Moment reply in chat** · For a linked reply with `nonce` equal to `moment_reply`, the `ciphertext` field contains this base64-encoded JSON object.
+**Moment reply in chat** · For a linked reply with `nonce` equal to `moment_reply`, the `message` field contains the display text. The `ciphertext` field contains this base64-encoded JSON object.
 
 ```json
 {

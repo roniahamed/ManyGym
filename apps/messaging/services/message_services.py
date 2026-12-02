@@ -68,6 +68,7 @@ def send_encrypted_message(
     search_tokens: Optional[List[str]] = None,
     shared_search_tokens: Optional[List[str]] = None,
     plaintext: str = "",
+    moment_reply: Optional[Dict[str, Any]] = None,
 ) -> EncryptedMessage:
     """
     Creates and records a message and dispatches real-time broadcast events.
@@ -194,6 +195,8 @@ def send_encrypted_message(
     if not is_hidden_for_receiver:
         conversation.last_message_at = message.sent_at
         conversation.last_message_preview = stored_plaintext[:255] if not is_encrypted else "🔒 Encrypted Message"
+        if moment_reply:
+            conversation.last_message_preview = f"Replied to moment: {moment_reply['message'][:40]}"
         conversation.save(update_fields=["last_message_at", "last_message_preview", "updated_at"])
 
     # Determine recipients and update unread count unless message is hidden for receiver
@@ -228,6 +231,9 @@ def send_encrypted_message(
         "delivery_status": message.delivery_status,
         "sent_at": message.sent_at.isoformat(),
     }
+
+    if moment_reply:
+        payload.update(message=moment_reply["message"], story_id=moment_reply["story_id"])
 
     room_payload = dict(payload)
     if is_hidden_for_receiver and receiver_user:

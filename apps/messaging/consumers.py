@@ -1,7 +1,7 @@
 """
 Django Channels WebSocket Consumer for Real-time End-to-End Encrypted Messaging.
 Supports JWT authentication, room multiplexing, typing indicators, read receipts,
-7-day Pin Code session gating, hidden/blocked message filtering, and unread badge updates.
+30-day Pin Code session gating, hidden/blocked message filtering, and unread badge updates.
 """
 
 from urllib.parse import parse_qs
@@ -215,7 +215,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         if hidden_for_user_id and str(self.user.id) == str(hidden_for_user_id):
             return
 
-        if not self.active_gym and msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
+        if msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
             if not await self.check_pin_session_active():
                 await self.send_json({
                     "type": "pin_required",
@@ -231,7 +231,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
     async def chat_incoming(self, event):
         """Dispatched to personal or gym room to notify of an incoming message."""
         msg_data = dict(event["data"])
-        if not self.active_gym and msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
+        if msg_data.get("conversation_type") == ConversationTypeEnum.USER_TO_USER:
             if not await self.check_pin_session_active():
                 await self.send_json({
                     "type": "pin_required",
@@ -248,7 +248,9 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
         })
 
     async def chat_pin_activated(self, event):
-        """Dispatched when the user activates their 7-day Pin Code session."""
+        """Dispatched when the user activates their 30-day Pin Code session."""
+        if event["data"].get("session_key") != self.pin_session_key:
+            return
         badge_info = await self.fetch_unread_badge_info()
         await self.send_json({
             "type": "pin_activated",

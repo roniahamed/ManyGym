@@ -11,7 +11,7 @@
   - `Authorization: Bearer <access_token>` (Required)
   - `Accept: application/json`
   - `Content-Type: application/json`
-  - `X-Device-Id: <device_id>` (Optional; used for 7-day Pin Code session tracking)
+  - `X-Device-Id: <device_id>` (Optional; used for 30-day Pin Code session tracking)
   - `X-Gym-Context: <gym_uuid>` (Optional; rejected on `/keys/backup/*` endpoints)
 
 ### Global Error Envelope
@@ -38,7 +38,7 @@
 
 ---
 
-## 2. Pin Code Backup, 7-Day Session & Forgot Pin Code (Mail OTP)
+## 2. Pin Code Backup, 30-Day Session & Forgot Pin Code (Mail OTP)
 
 ### 2.1. Get Pin Code Status
 
@@ -52,10 +52,10 @@
 | `has_backup` | `boolean` | No | `true` if active Pin Code backup exists. |
 | `has_pin_code` | `boolean` | No | Alias of `has_backup`. |
 | `can_set_pin` | `boolean` | No | `true` if Pin Code has not been set yet (`false` once set). |
-| `pin_session_active` | `boolean` | No | `true` if no Pin Code is set or current device/token has an active 7-day session. |
+| `pin_session_active` | `boolean` | No | `true` if no Pin Code is set or current device/token has an active 30-day session. |
 | `pin_required` | `boolean` | No | `true` if `has_pin_code` is `true` and `pin_session_active` is `false`. |
-| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp of current 7-day Pin Code session. |
-| `pin_session_lifetime_days` | `integer` | No | Pin Code session lifetime in days (`7`). |
+| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp of current 30-day Pin Code session. |
+| `pin_session_lifetime_days` | `integer` | No | Pin Code session lifetime in days (`30`). |
 | `secret_type` | `string` | Yes | `"pin"` or `"passphrase"`. |
 | `pin_length` | `integer` | No | Expected numeric Pin Code length (`5`). |
 | `kdf_algorithm` | `string` | Yes | `"pbkdf2_sha256"` or `"argon2id"`. |
@@ -84,7 +84,7 @@
   "pin_session_active": false,
   "pin_required": true,
   "pin_session_expires_at": null,
-  "pin_session_lifetime_days": 7,
+  "pin_session_lifetime_days": 30,
   "secret_type": "pin",
   "pin_length": 5,
   "kdf_algorithm": "pbkdf2_sha256",
@@ -160,7 +160,7 @@
 ### 2.3. Set Pin Code (Set Once)
 
 - **Endpoint:** `POST /api/v1/messaging/keys/backup/` (or `PUT /api/v1/messaging/keys/backup/`)
-- **Rule:** Can be set only once (`409 Conflict` on subsequent calls). Automatically activates a 7-day Pin Code session.
+- **Rule:** Can be set only once (`409 Conflict` on subsequent calls). Automatically activates a 30-day Pin Code session.
 
 #### Request Payload Fields
 
@@ -168,7 +168,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `pin_code` | `string` | Conditional | 5 digits (`^\d{5}$`), default `""` | Primary 5-digit Pin Code. |
 | `recovery_code` | `string` | Conditional | 5 digits (`^\d{5}$`), default `""` | Backward-compatible alias for `pin_code`. |
-| `device_id` | `string` | No | Max `100` chars, default `""` | Device identifier for 7-day session tracking. |
+| `device_id` | `string` | No | Max `100` chars, default `""` | Device identifier for 30-day session tracking. |
 | `backup_public_key` | `string` | Conditional | Default `""` | Base64 X25519 master/backup public key (required in client-bundle mode). |
 | `encrypted_key_bundle` | `string` | Conditional | Default `""` | Base64 encrypted key bundle (required in client-bundle mode). |
 | `nonce` | `string` | Conditional | Max `255` chars, default `""` | Base64 AEAD nonce (required in client-bundle mode). |
@@ -207,7 +207,7 @@
 | `has_recovery_bundle` | `boolean` | Whether secondary recovery bundle exists. |
 | `is_active` | `boolean` | Active flag. |
 | `pin_session_active` | `boolean` | `true`. |
-| `pin_session_lifetime_days` | `integer` | `7`. |
+| `pin_session_lifetime_days` | `integer` | `30`. |
 
 #### Response Payload (`200 OK`)
 
@@ -223,16 +223,16 @@
   "has_recovery_bundle": false,
   "is_active": true,
   "pin_session_active": true,
-  "pin_session_lifetime_days": 7
+  "pin_session_lifetime_days": 30
 }
 ```
 
 ---
 
-### 2.4. Verify Pin Code / Restore E2EE Backup (Activate 7-Day Session)
+### 2.4. Verify Pin Code / Restore E2EE Backup (Activate 30-Day Session)
 
 - **Endpoints:** `POST /api/v1/messaging/keys/backup/verify-pin/` or `POST /api/v1/messaging/keys/backup/restore/`
-- **Behavior:** Verifies the 5-digit Pin Code, activates a 7-day session for the device/token, unlocks all pending incoming messages, and broadcasts `pin_activated` over WebSocket.
+- **Behavior:** Verifies the 5-digit Pin Code, activates a 30-day session for the device/token, unlocks all pending incoming messages, and broadcasts `pin_activated` over WebSocket.
 
 #### Request Payload Fields
 
@@ -243,7 +243,7 @@
 | `auth_proof` | `string` | Conditional | Max `255` chars, default `""` | Client-derived auth proof. |
 | `success` | `boolean` | No | `boolean` or `null`, default `null` | Client decryption status when `requires_auth_proof` is `false`. |
 | `use_recovery` | `boolean` | No | Default `false` | Fetch secondary `recovery_encrypted_bundle` if `true`. |
-| `device_id` | `string` | No | Max `100` chars, default `""` | Device ID for 7-day session and optional key registration. |
+| `device_id` | `string` | No | Max `100` chars, default `""` | Device ID for 30-day session and optional key registration. |
 | `device_name` | `string` | No | Max `150` chars, default `""` | Human-readable device label. |
 | `identity_key` | `string` | No | Default `""` | Public identity key for device registration. |
 | `signed_prekey` | `string` | No | Default `""` | Public signed pre-key for device registration. |
@@ -283,8 +283,8 @@
 | `key_version` | `integer` | No | Backup version. |
 | `last_restored_at` | `string (datetime)` | Yes | Timestamp of verification/restore. |
 | `pin_session_active` | `boolean` | No | `true`. |
-| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp (`+7 days`). |
-| `pin_session_lifetime_days` | `integer` | No | `7`. |
+| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp (`+30 days`). |
+| `pin_session_lifetime_days` | `integer` | No | `30`. |
 | `registered_device` | `object` | Yes | `{ device_id, device_name, algorithm, is_active }` or `null`. |
 | `restored_keys` | `object` | Conditional | Included when `pin_code`/`recovery_code` supplied (`{ master_private_key, master_public_key, search_key }`). |
 
@@ -307,8 +307,8 @@
   "key_version": 1,
   "last_restored_at": "2026-11-30T09:00:00Z",
   "pin_session_active": true,
-  "pin_session_expires_at": "2026-12-07T09:00:00Z",
-  "pin_session_lifetime_days": 7,
+  "pin_session_expires_at": "2026-12-30T09:00:00Z",
+  "pin_session_lifetime_days": 30,
   "registered_device": {
     "device_id": "bob-pixel-9",
     "device_name": "Bob Pixel 9",
@@ -422,7 +422,7 @@
 ### 2.7. Forgot Pin Code — Reset Pin Code with Mail OTP
 
 - **Endpoint:** `POST /api/v1/messaging/keys/backup/reset-pin/`
-- **Behavior:** Consumes Mail OTP, updates Pin Code, invalidates all existing Pin Code sessions on other devices, and activates a new 7-day session for the current device/token.
+- **Behavior:** Consumes Mail OTP, updates Pin Code, invalidates all existing Pin Code sessions on other devices, and activates a new 30-day session for the current device/token.
 
 #### Request Payload Fields
 
@@ -431,7 +431,7 @@
 | `otp_code` | `string` | Yes | Strict string, max `10` chars, non-blank | 6-digit Mail OTP code. |
 | `new_pin_code` | `string` | Conditional | 5 digits (`^\d{5}$`), default `""` | New 5-digit Pin Code. |
 | `pin_code` | `string` | Conditional | 5 digits (`^\d{5}$`), default `""` | Alias for `new_pin_code`. |
-| `device_id` | `string` | No | Max `100` chars, default `""` | Device ID for 7-day session activation. |
+| `device_id` | `string` | No | Max `100` chars, default `""` | Device ID for 30-day session activation. |
 | `backup_public_key` | `string` | Conditional | Default `""` | Base64 master/backup public key (required in client-bundle mode). |
 | `encrypted_key_bundle` | `string` | Conditional | Default `""` | Base64 encrypted key bundle (required in client-bundle mode). |
 | `nonce` | `string` | Conditional | Max `255` chars, default `""` | Base64 AEAD nonce (required in client-bundle mode). |
@@ -462,8 +462,8 @@
 | `backup_public_key` | `string` | No | Base64 master/backup public key. |
 | `backup_key_fingerprint` | `string` | No | SHA-256 fingerprint of `backup_public_key`. |
 | `pin_session_active` | `boolean` | No | `true`. |
-| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp (`+7 days`). |
-| `pin_session_lifetime_days` | `integer` | No | `7`. |
+| `pin_session_expires_at` | `string (datetime)` | Yes | ISO-8601 expiration timestamp (`+30 days`). |
+| `pin_session_lifetime_days` | `integer` | No | `30`. |
 
 #### Response Payload (`200 OK`)
 
@@ -476,8 +476,8 @@
   "backup_public_key": "bmV3X2JhY2t1cF9wdWJsaWNfa2V5==",
   "backup_key_fingerprint": "a1b2c3d4e5f60718",
   "pin_session_active": true,
-  "pin_session_expires_at": "2026-12-07T09:15:00Z",
-  "pin_session_lifetime_days": 7
+  "pin_session_expires_at": "2026-12-30T09:15:00Z",
+  "pin_session_lifetime_days": 30
 }
 ```
 
@@ -530,7 +530,7 @@
 | `unread_count` | `integer` | No | Viewer's unread count (`0` when `pin_locked` is `true`). |
 | `is_muted` | `boolean` | No | Viewer's mute flag. |
 | `is_archived` | `boolean` | No | `true` when `container` is `"archived"`. |
-| `pin_locked` | `boolean` | No | `true` when personal E2EE chat is locked awaiting 7-day Pin Code activation. |
+| `pin_locked` | `boolean` | No | `true` when personal E2EE chat is locked awaiting 30-day Pin Code activation. |
 | `can_send_message` | `boolean` | No | `false` when viewer blocked the peer or peer is deactivated. |
 | `can_view_profile` | `boolean` | No | `false` when peer is deactivated (or blocked by viewer). |
 | `is_blocked_by_me` | `boolean` | No | `true` if viewer has a full social block (`UserBlockedUser`) on peer. |
@@ -1068,7 +1068,7 @@ Not dispatched for `archived`, `spam`, `requests`, muted chats, or blocked incom
 
 ### 4.4. `pin_required`
 
-Sent instead of `new_message` / `incoming_notification` when `user_to_user` messages arrive while the 7-day Pin Code session is inactive or expired.
+Sent instead of `new_message` / `incoming_notification` when `user_to_user` messages arrive while the 30-day Pin Code session is inactive or expired.
 
 ```json
 {
@@ -1085,7 +1085,7 @@ Sent instead of `new_message` / `incoming_notification` when `user_to_user` mess
   "data": {
     "user_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "session_key": "device:alice-web-chrome",
-    "expires_at": "2026-12-07T09:00:00Z"
+    "expires_at": "2026-12-30T09:00:00Z"
   },
   "unread_conversations_count": 1,
   "browser_tab_title": "Manygym (1)"

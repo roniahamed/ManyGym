@@ -560,90 +560,50 @@ def create_story_reply(
 
     # Resolve linked conversation and dispatch chat message if messaging module is active
     conversation_id = None
-    try:
-        import base64
-        import json
-        from apps.messaging.models import (
-            ConversationParticipant,
-            EncryptedMessage,
-            MessageDeliveryStatusEnum,
-            MessageSenderTypeEnum,
+    import base64
+    import json
+    from apps.messaging.services import (
+        get_or_create_gym_to_gym_conversation,
+        get_or_create_user_to_user_conversation,
+        get_or_create_user_to_gym_conversation,
+        send_encrypted_message,
+    )
+    from common.enums import MessageSenderTypeEnum
+
+    conv = None
+    sender_gym = gym if owner_type == StoryOwnerTypeEnum.GYM else None
+    if sender_gym:
+        if story.owner_type == StoryOwnerTypeEnum.USER:
+            conv = get_or_create_user_to_gym_conversation(story.user, sender_gym, initiated_by="gym", initiator_user=user)
+        elif story.gym_id != sender_gym.id:
+            conv = get_or_create_gym_to_gym_conversation(user, sender_gym, story.gym)
+    elif story.owner_type == StoryOwnerTypeEnum.GYM:
+        conv = get_or_create_user_to_gym_conversation(user, story.gym)
+    elif story.user_id != user.id:
+        conv = get_or_create_user_to_user_conversation(user, story.user)
+
+    if conv:
+        conversation_id = conv.id
+        msg_payload = {
+            "type": "moment_reply",
+            "story_id": str(story.id),
+            "moment_id": str(story.id),
+            "media_url": story.media_url,
+            "thumbnail_url": story.thumbnail_url or story.media_url,
+            "caption": story.caption or "",
+            "message": cleaned_msg,
+        }
+        encoded_body = base64.b64encode(json.dumps(msg_payload).encode("utf-8")).decode("utf-8")
+
+        send_encrypted_message(
+            conversation=conv,
+            sender_type=MessageSenderTypeEnum.GYM if sender_gym else MessageSenderTypeEnum.USER,
+            sender_user=user,
+            sender_gym=sender_gym,
+            nonce="moment_reply",
+            ciphertext=encoded_body,
+            moment_reply=msg_payload,
         )
-        from apps.messaging.services.conversation_services import (
-            get_or_create_user_to_user_conversation,
-            get_or_create_user_to_gym_conversation,
-        )
-        from apps.messaging.services.device_key_services import broadcast_realtime_event
-
-        conv = None
-        if story.owner_type == StoryOwnerTypeEnum.USER and story.user_id != user.id:
-            conv = get_or_create_user_to_user_conversation(user, story.user)
-            conversation_id = conv.id
-        elif story.owner_type == StoryOwnerTypeEnum.GYM and story.gym_id:
-            conv = get_or_create_user_to_gym_conversation(user, story.gym)
-            conversation_id = conv.id
-
-        if conv:
-            msg_payload = {
-                "type": "moment_reply",
-                "story_id": str(story.id),
-                "moment_id": str(story.id),
-                "media_url": story.media_url,
-                "thumbnail_url": story.thumbnail_url or story.media_url,
-                "caption": story.caption or "",
-                "message": cleaned_msg,
-            }
-            encoded_body = base64.b64encode(json.dumps(msg_payload).encode("utf-8")).decode("utf-8")
-
-            sender_type_val = MessageSenderTypeEnum.GYM if owner_type == StoryOwnerTypeEnum.GYM else MessageSenderTypeEnum.USER
-            msg = EncryptedMessage.objects.create(
-                conversation=conv,
-                sender_type=sender_type_val,
-                sender_user=user,
-                sender_gym=gym if owner_type == StoryOwnerTypeEnum.GYM else None,
-                ciphertext=encoded_body,
-                nonce="moment_reply",
-                delivery_status=MessageDeliveryStatusEnum.SENT,
-                sent_at=timezone.now(),
-            )
-
-            preview_text = f"Replied to moment: {cleaned_msg[:40]}"
-            conv.last_message_at = msg.sent_at
-            conv.last_message_preview = preview_text
-            conv.save(update_fields=["last_message_at", "last_message_preview", "updated_at"])
-
-            other_qs = ConversationParticipant.objects.filter(conversation=conv)
-            if sender_type_val == MessageSenderTypeEnum.USER:
-                other_qs = other_qs.exclude(user=user)
-            elif sender_type_val == MessageSenderTypeEnum.GYM:
-                other_qs = other_qs.exclude(gym=gym)
-
-            other_targets = list(other_qs.values_list("user_id", "gym_id"))
-            other_qs.update(unread_count=F("unread_count") + 1, updated_at=timezone.now())
-
-            try:
-                ws_payload = {
-                    "id": str(msg.id),
-                    "conversation_id": str(conv.id),
-                    "sender_type": msg.sender_type,
-                    "sender_user_id": str(user.id),
-                    "sender_gym_id": str(gym.id) if gym else None,
-                    "ciphertext": msg.ciphertext,
-                    "nonce": msg.nonce,
-                    "sent_at": msg.sent_at.isoformat(),
-                    "story_id": str(story.id),
-                    "message": cleaned_msg,
-                }
-                broadcast_realtime_event(f"chat_conversation_{conv.id}", "chat_message", ws_payload)
-                for u_id, g_id in other_targets:
-                    if u_id:
-                        broadcast_realtime_event(f"chat_user_{u_id}", "chat_incoming", ws_payload)
-                    elif g_id:
-                        broadcast_realtime_event(f"chat_gym_{g_id}", "chat_incoming", ws_payload)
-            except Exception:
-                pass
-    except Exception:
-        pass
 
     clean_media = (media_url or "").strip()
 

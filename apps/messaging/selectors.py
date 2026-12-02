@@ -105,7 +105,7 @@ def get_user_e2ee_backup_status(
     device_id: str = "",
     raw_token: str = "",
 ) -> Dict[str, Any]:
-    """Returns personal user Pin Code / E2EE backup status, KDF parameters, and 7-day session status."""
+    """Returns personal user Pin Code / E2EE backup status, KDF parameters, and 30-day session status."""
     backup = UserE2EEBackup.objects.filter(user=user, is_active=True).first()
     if not backup:
         return {
@@ -513,7 +513,7 @@ def get_conversation_by_id(
     return conversation
 
 
-def _resolve_message_cursor_timestamp(conversation: Conversation, cursor_value: str):
+def _message_cursor_filter(conversation: Conversation, cursor_value: str, lookup: str):
     """Resolves either a message UUID or an ISO-8601 datetime string into a timestamp cursor."""
     if not cursor_value:
         return None
@@ -527,14 +527,14 @@ def _resolve_message_cursor_timestamp(conversation: Conversation, cursor_value: 
         )
         if msg_ts is None:
             raise ResourceNotFoundError("Cursor message not found in this conversation.")
-        return msg_ts
+        return Q(**{f"sent_at__{lookup}": msg_ts}) | Q(sent_at=msg_ts, **{f"id__{lookup}": msg_uuid})
     except (ValueError, TypeError):
         dt = parse_datetime(val)
         if dt is None:
             raise DomainValidationError("Invalid cursor format. Provide a message UUID or ISO-8601 timestamp.")
         if timezone.is_naive(dt):
             dt = timezone.make_aware(dt, timezone.get_current_timezone())
-        return dt
+        return Q(**{f"sent_at__{lookup}": dt})
 
 
 def list_conversation_messages(
@@ -550,7 +550,7 @@ def list_conversation_messages(
     """
     Retrieves encrypted messages for a conversation for client decryption & new-device history sync.
     - Excludes messages hidden for the requesting user (block on getting messages / user block).
-    - If the conversation is personal E2EE (user_to_user) and the user's 7-day Pin Code session is not active,
+    - If the conversation is personal E2EE (user_to_user) and the user's 30-day Pin Code session is not active,
       withholds all E2EE message history and new messages until Pin Code is activated.
     """
     conversation = get_conversation_by_id(conversation_id, user, gym=gym, prefetch_participants=False)
@@ -596,14 +596,12 @@ def list_conversation_messages(
         qs = qs.exclude(hidden_for_user=user)
 
     if before:
-        before_ts = _resolve_message_cursor_timestamp(conversation, before)
-        qs = qs.filter(sent_at__lt=before_ts)
+        qs = qs.filter(_message_cursor_filter(conversation, before, "lt"))
     if after:
-        after_ts = _resolve_message_cursor_timestamp(conversation, after)
-        qs = qs.filter(sent_at__gt=after_ts)
+        qs = qs.filter(_message_cursor_filter(conversation, after, "gt"))
 
     ordering = "-sent_at" if str(order).lower() == "desc" else "sent_at"
-    return qs.order_by(ordering)[:limit]
+    return qs.order_by(ordering, "-id" if ordering == "-sent_at" else "id")[:limit]
 
 
 def get_unread_conversations_count(

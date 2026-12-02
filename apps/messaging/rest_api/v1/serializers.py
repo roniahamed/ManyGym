@@ -3,6 +3,8 @@ Serializers for End-to-End Encrypted (E2EE) Messaging.
 Provides input validation, payload shaping, and response representations.
 """
 
+import base64
+import json
 import uuid
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -659,6 +661,13 @@ class EncryptedMessageSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_message(self, obj):
+        if obj.nonce == "moment_reply":
+            try:
+                payload = json.loads(base64.b64decode(obj.ciphertext, validate=True))
+            except (ValueError, UnicodeError, RecursionError):
+                return None
+            if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                return payload["message"]
         if not obj.is_encrypted:
             return obj.plaintext
         return None
