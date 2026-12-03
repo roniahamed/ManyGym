@@ -300,6 +300,7 @@ class StoryPrivacyEnum(models.TextChoices):
     """Privacy visibility levels for stories (Public users: public/followers/private; Gym: public/followers/members_only/private)."""
     PUBLIC = "public", "Public"
     FOLLOWERS = "followers", "Followers"
+    ONLY_FOLLOWERS = "only_followers", "Only Some People"
     MEMBERS_ONLY = "members_only", "Members Only"
     PRIVATE = "private", "Private"
 
@@ -307,12 +308,14 @@ class StoryPrivacyEnum(models.TextChoices):
 USER_STORY_PRIVACY_VALUES = (
     StoryPrivacyEnum.PUBLIC,
     StoryPrivacyEnum.FOLLOWERS,
+    StoryPrivacyEnum.ONLY_FOLLOWERS,
     StoryPrivacyEnum.PRIVATE,
 )
 
 GYM_STORY_PRIVACY_VALUES = (
     StoryPrivacyEnum.PUBLIC,
     StoryPrivacyEnum.FOLLOWERS,
+    StoryPrivacyEnum.ONLY_FOLLOWERS,
     StoryPrivacyEnum.MEMBERS_ONLY,
     StoryPrivacyEnum.PRIVATE,
 )

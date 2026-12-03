@@ -117,6 +117,7 @@ class StoryCreateSerializer(serializers.Serializer):
         default=StoryPrivacyEnum.PUBLIC,
         help_text="Public users: public, followers, private. Gyms: public, followers, members_only, private.",
     )
+    follower_ids = serializers.ListField(child=StrictUUIDField(), required=False)
     caption = StrictCharField(
         max_length=500,
         required=False,

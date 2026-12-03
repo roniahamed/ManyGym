@@ -228,6 +228,10 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             "message": msg_data,
         })
 
+    async def incoming_notification(self, event):
+        """Deliver an in-app notification to the connected client."""
+        await self.send_json({"type": "notification.alert", "notification": event["data"]})
+
     async def chat_incoming(self, event):
         """Dispatched to personal or gym room to notify of an incoming message."""
         msg_data = dict(event["data"])

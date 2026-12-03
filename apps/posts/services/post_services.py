@@ -520,6 +520,7 @@ def repost_post(
         owner_type=story_owner_type,
         gym=gym if story_owner_type == StoryOwnerTypeEnum.GYM else None,
         source_post_id=source_post_id,
+        follower_ids=follower_ids,
         media_file=media_file,
         media_url=media_url,
         thumbnail_url=thumbnail_url,

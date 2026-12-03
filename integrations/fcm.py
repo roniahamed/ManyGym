@@ -136,8 +136,8 @@ class FCMClient:
                     channel_id="manygym_notifications",
                 ),
             )
-            apns_config = messaging.ApnsConfig(
-                payload=messaging.ApnsPayload(
+            apns_config = messaging.APNSConfig(
+                payload=messaging.APNSPayload(
                     aps=messaging.Aps(
                         sound="default",
                         badge=1,

@@ -90,6 +90,8 @@ def normalize_story_privacy(privacy: Optional[str], owner_type: str) -> str:
         raise DomainValidationError("Privacy must be a valid string.")
 
     cleaned = privacy.strip().lower().replace(" ", "_")
+    if cleaned == "only_some_people":
+        cleaned = StoryPrivacyEnum.ONLY_FOLLOWERS
     if cleaned == "gym_members_only":
         cleaned = StoryPrivacyEnum.MEMBERS_ONLY
 
@@ -232,6 +234,7 @@ def create_story(
     caption: Optional[str] = None,
     background_color: Optional[str] = None,
     source_story_id=None,
+    follower_ids=None,
 ) -> Story:
     """
     Atomically creates a Story uploaded by either a Public User or a Gym.
@@ -243,6 +246,11 @@ def create_story(
 
     resolved_lifetime = normalize_lifetime_hours(lifetime_hours)
     resolved_privacy = normalize_story_privacy(privacy, owner_type=owner_type)
+    from apps.posts.services.post_services import validate_post_audience_users
+    selected_ids = validate_post_audience_users(
+        privacy=resolved_privacy, follower_ids=follower_ids, owner_type=owner_type,
+        author_user=user, gym=gym,
+    )
     clean_caption = _clean_optional_caption(caption)
     clean_bg = _clean_optional_bg_color(background_color)
 
@@ -407,6 +415,9 @@ def create_story(
         raise DomainValidationError(
             "A single media file (image or video) or media_url is required to upload a story."
         )
+
+    if selected_ids:
+        story.audience_users.set(selected_ids)
 
     if owner_type == StoryOwnerTypeEnum.GYM and gym is not None:
         try:

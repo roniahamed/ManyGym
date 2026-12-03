@@ -112,6 +112,8 @@ class Story(OptimizedMediaMixin, models.Model):
         help_text="Public user: public/followers/private; Gym: public/followers/members_only/private.",
     )
 
+    audience_users = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="selected_individual_moments", blank=True)
+
     replied_users = models.ManyToManyField(settings.AUTH_USER_MODEL, related_name="+", blank=True)
 
     # Lifecycle & Engagement counters

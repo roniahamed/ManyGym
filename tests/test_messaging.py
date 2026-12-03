@@ -529,3 +529,27 @@ class TestRealtimeWebSocketChatConsumer:
             await communicator.disconnect()
 
         run_ws()
+
+@pytest.mark.django_db(transaction=True)
+def test_realtime_notification_survives_idle_redis_connection(alice):
+    import asyncio
+    from asgiref.sync import async_to_sync
+    from channels.layers import get_channel_layer
+
+    token = issue_context_token(alice, context_type=TokenContextType.PERSONAL)["access"]
+
+    @async_to_sync
+    async def run_ws():
+        socket = WebsocketCommunicator(ChatConsumer.as_asgi(), f"/ws/chat/?token={token}")
+        assert (await socket.connect())[0]
+        assert (await socket.receive_json_from())["type"] == "connection_established"
+        await asyncio.sleep(7)
+        await get_channel_layer().group_send(
+            f"chat_user_{alice.id}", {"type": "incoming_notification", "data": {"id": "test"}}
+        )
+        assert await socket.receive_json_from(timeout=3) == {
+            "type": "notification.alert", "notification": {"id": "test"}
+        }
+        await socket.disconnect()
+
+    run_ws()

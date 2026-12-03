@@ -137,3 +137,11 @@ When populated, `actor` contains `id`, `email`, `full_name` and `profile_photo`.
 ```
 
 `source_story_id` is null for Moments created without a source story. On a reshare, the Moment response identifies the original story, while notification `data.source_story_id` identifies the selected share. Use `expires_at` for the countdown. HTTP 400 covers conflicting media or invalid input. HTTP 404 means the selected story is unavailable.
+
+## Real-time notifications and selected Moment audiences
+
+The chat WebSocket sends `{"type":"notification.alert","notification":{...}}` when an in-app notification is created or updated. `notification` contains the same notification representation as the REST API. Reconnect after a disconnection and refresh the notification feed to recover missed events.
+
+For a post or profile repost, use `"privacy":"only_followers"` with `"follower_ids":["<user-uuid>"]`. Moment creation and post-to-Moment reposts also accept these fields to restrict that individual Moment to the selected current followers. The owner or authorized gym staff retain access. A shared post's original privacy also applies. The separate `/api/v1/moments/audience/` setting continues to apply to direct Moments.
+
+The membership expiry job runs at 00:05 UTC and matches exact end dates: three days ahead for active subscriptions, or the previous day for active or expired subscriptions. For example, on 3 December it matches 6 December and 2 December respectively.

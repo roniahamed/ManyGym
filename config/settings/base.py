@@ -136,7 +136,7 @@ CHANNEL_LAYERS = {
             default="channels_redis.core.RedisChannelLayer",
         ),
         "CONFIG": {
-            "hosts": [f"redis://{REDIS_HOST}:{REDIS_PORT}/2"],
+            "hosts": [{"address": f"redis://{REDIS_HOST}:{REDIS_PORT}/2", "socket_timeout": None}],
         },
     },
 }

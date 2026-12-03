@@ -1139,3 +1139,22 @@ def test_post_to_moment_share_enforces_original_post_privacy_while_moment_share_
     assert EncryptedMessageSerializer(context={"request": req}).get_moment_preview(
         SimpleNamespace(is_encrypted=False, plaintext=f"http://testserver{link}")
     ) is not None
+
+@pytest.mark.django_db
+def test_individual_moment_selected_followers(story_users):
+    alice, bob, carol = (story_users[name] for name in ("alice", "bob", "carol"))
+    UserFollow.objects.create(follower=bob, followed_user=alice)
+    UserFollow.objects.create(follower=carol, followed_user=alice)
+    owner = _auth_client(alice)
+    response = owner.post("/api/v1/moments/", {
+        "media_url": "https://cdn.example.com/photo.jpg", "privacy": "only_followers",
+        "follower_ids": [str(bob.pk)],
+    }, format="json")
+    assert response.status_code == 201, response.content
+    moment_id = response.json()["id"]
+    for client, allowed in ((_auth_client(bob), True), (_auth_client(carol), False), (APIClient(), False)):
+        ids = [item["id"] for item in client.get("/api/v1/moments/").json()["results"]]
+        assert (moment_id in ids) == allowed
+        assert (client.get(f"/api/v1/stories/{moment_id}/").status_code == 200) == allowed
+    UserFollow.objects.filter(follower=bob, followed_user=alice).delete()
+    assert _auth_client(bob).get(f"/api/v1/stories/{moment_id}/").status_code != 200
